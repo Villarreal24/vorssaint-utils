@@ -3,12 +3,16 @@
 
 import Foundation
 
-/// Reads Pi and Gentle-Pi session logs, keeping only their Anthropic usage:
-/// the replies and the billed `cache_warm` requests. Pi has no turns or
-/// limits the island follows, so nothing but usage leaves a line, and no
-/// prompt, reply or tool output is kept.
+/// Reads Pi, Gentle-Pi and Gentle-Agents session logs, keeping their Anthropic
+/// and OpenAI/Codex usage: assistant replies and billed `cache_warm` requests.
+/// Pi has no turns or limits the island follows, so nothing but usage leaves a
+/// line, and no prompt, reply or tool output is kept.
 struct PiReader: AgentHarnessReader {
-    var provider: AgentProvider { .pi }
+    let provider: AgentProvider
+
+    init(provider: AgentProvider = .pi) {
+        self.provider = provider
+    }
 
     func parse(_ line: Data, state: inout AgentLogState, now: Date) -> [AgentLogEntry] {
         if AgentLogParser.contains(line, #""type":"session""#) { adopt(line, into: &state) }
@@ -32,12 +36,12 @@ struct PiReader: AgentHarnessReader {
         default:
             return []
         }
-        guard source["provider"] as? String == "anthropic" else { return [] }
+        guard let targetProvider = Self.mappedProvider(source["provider"] as? String) else { return [] }
         let model = AgentLogParser.native(source["model"] as? String ?? "")
         guard !model.isEmpty, !model.hasPrefix("<") else { return [] }
 
         var billable = AgentBillable()
-        // Pi's `output` already holds the reasoning tokens, as Claude's does.
+        // Pi's `output` already holds the reasoning tokens for both Anthropic and OpenAI/Codex.
         billable.tokens = AgentTokens(
             input: AgentLogParser.int(usage["input"]), cacheWrite: AgentLogParser.int(usage["cacheWrite"]),
             cacheRead: AgentLogParser.int(usage["cacheRead"]), output: AgentLogParser.int(usage["output"]),
@@ -55,8 +59,8 @@ struct PiReader: AgentHarnessReader {
         } else {
             key = "pi:entry:\(json["timestamp"] as? String ?? "\(date.timeIntervalSince1970)"):\(json["id"] as? String ?? state.session)"
         }
-        let priced = AgentPricing.cost(billable, model: model)
-        var record = AgentUsageRecord(provider: .pi, date: date, model: model, project: state.project, session: state.session,
+        let priced = AgentPricing.cost(billable, model: model, at: date)
+        var record = AgentUsageRecord(provider: targetProvider, date: date, model: model, project: state.project, session: state.session,
                                       tokens: billable.tokens, cost: priced.cost, savings: priced.savings)
         // The recorded charge outranks the list price. A zero beside real
         // tokens is a model Pi had no price for, not a free reply.
@@ -65,6 +69,14 @@ struct PiReader: AgentHarnessReader {
             record.reportedCost = true
         }
         return [.usage(key: key, record: record, billable: billable)]
+    }
+
+    private static func mappedProvider(_ raw: String?) -> AgentProvider? {
+        switch raw?.lowercased() {
+        case "anthropic": return .pi
+        case "openai", "openai-codex": return .piCodex
+        default: return nil
+        }
     }
 
     private func recordedCost(_ value: Any?) -> Double? {

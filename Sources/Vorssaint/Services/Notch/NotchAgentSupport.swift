@@ -89,7 +89,7 @@ enum NotchAgentSupport {
     /// The agents with a card, as switched on in Settings.
     static func providers(in defaults: UserDefaults = .standard) -> [AgentProvider] {
         AgentProvider.allCases.filter {
-            $0 != .pi && defaults.object(forKey: key(for: $0)) as? Bool ?? true
+            !$0.isPi && defaults.object(forKey: key(for: $0)) as? Bool ?? true
         }
     }
 
@@ -103,16 +103,20 @@ enum NotchAgentSupport {
         }
     }
 
-    /// The providers whose logs are read: Pi's follow Claude's setting.
+    /// The providers whose logs are read: Pi's Anthropic and Codex records follow
+    /// Claude's and Codex's respective settings.
     static func readers(in defaults: UserDefaults = .standard) -> [AgentProvider] {
         let wanted = providers(in: defaults)
-        return wanted.contains(.claude) ? wanted + [.pi] : wanted
+        var result = wanted
+        if wanted.contains(.claude) { result.append(.pi) }
+        if wanted.contains(.codex) { result.append(.piCodex) }
+        return result
     }
 
     static func key(for provider: AgentProvider) -> String {
         switch provider {
         case .claude, .pi: return DefaultsKey.notchAgentsClaude
-        case .codex: return DefaultsKey.notchAgentsCodex
+        case .codex, .piCodex: return DefaultsKey.notchAgentsCodex
         case .opencode: return DefaultsKey.notchAgentsOpenCode
         case .copilot: return DefaultsKey.notchAgentsCopilot
         case .cursor: return DefaultsKey.notchAgentsCursor
@@ -338,8 +342,9 @@ enum NotchAgentSupport {
             // the card names once others have cards.
             case .resets: return providers.contains(.codex)
                 ? [NotchAgentTile(card: .resets, provider: .codex, namesDefaultAccount: !codexAccounts.isEmpty)] : []
-            // Claude Code and Pi are the harnesses it compares.
-            case .harnesses: return providers.contains(.claude) ? [NotchAgentTile(card: .harnesses, provider: nil)] : []
+            // Claude Code, Codex and Pi are the harnesses it compares.
+            case .harnesses: return (providers.contains(.claude) || providers.contains(.codex))
+                ? [NotchAgentTile(card: .harnesses, provider: nil)] : []
             case .live:
                 let working = snapshot.live.contains { providers.contains($0.provider) }
                 return [NotchAgentTile(card: .live, provider: nil, idleProviderCount: working ? 0 : providers.count)]

@@ -329,7 +329,7 @@ final class AgentUsageService: ObservableObject {
             // A budget already passed before launch is history, not news.
             let today = Calendar.autoupdatingCurrent.startOfDay(for: now)
             if let budget = NotchAgentSupport.dailyBudget(),
-               store.records.lazy.filter({ $0.date >= today }).reduce(0.0, { $0 + ($1.cost ?? 0) }) >= budget {
+               store.records.lazy.filter({ $0.date >= today && self.enabled.contains($0.provider) }).reduce(0.0, { $0 + ($1.cost ?? 0) }) >= budget {
                 budgetDay = today
             }
             watch(roots)
@@ -564,7 +564,14 @@ final class AgentUsageService: ObservableObject {
         let consume: (Data) -> Void = { [self] line in
             // Apply in log order while the chunk is alive instead of retaining
             // every parsed entry until a potentially multi-gigabyte file ends.
-            let entries = provider.reader.parse(line, state: &cursor.state, now: now)
+            let parsed = provider.reader.parse(line, state: &cursor.state, now: now)
+            // One Pi log can hold both Anthropic and OpenAI/Codex replies; keep only
+            // the target providers enabled in Settings so disabled ones never enter
+            // the store, archive or daily budget checks.
+            let entries = provider.isPi ? parsed.filter { entry in
+                guard case .usage(_, let record, _) = entry else { return true }
+                return enabled.contains(record.provider)
+            } : parsed
             guard !entries.isEmpty else { return }
             changed = true
             let isSubagent = provider == .opencode && !cursor.state.parentSession.isEmpty

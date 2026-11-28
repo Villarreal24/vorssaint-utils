@@ -105,7 +105,8 @@ final class AgentUsageStore {
             case .usage(let key, let record, let billable):
                 // Copilot's session totals and Cursor's occasional metered replies
                 // do not describe a complete live turn.
-                let historyOnly = provider == .copilot || provider == .pi || (provider == .cursor && key.hasPrefix("cursor-transcript:"))
+                let historyOnly = provider == .copilot || provider.isPi || record.provider.isPi
+                    || (provider == .cursor && key.hasPrefix("cursor-transcript:"))
                 let turn = historyOnly ? nil : tracksTurns ? file : parent
                 add(record, billable: billable, key: key, source: file, turn: turn, subagent: !tracksTurns)
             case .usageModel(let key, let model):
@@ -645,16 +646,24 @@ struct AgentLogRoot: Equatable {
             guard providers.contains(provider) else { return nil }
             return AgentLogRoot(provider: provider, url: canonical(home.appending(path: path, directoryHint: .isDirectory)))
         }
-        return claude + others + (providers.contains(.pi) ? piRoots(home: home) : [])
+        let needsPi = providers.contains(.pi) || providers.contains(.piCodex)
+        return claude + others + (needsPi ? piRoots(home: home) : [])
     }
 
-    /// Where Gentle-Pi and Pi keep their sessions. Folders that resolve to
-    /// the same place are read once.
+    /// Where Gentle-Pi, Gentle-Agents and Pi keep their sessions. Folders that
+    /// resolve to the same place are read once.
     static func piRoots(home: URL) -> [AgentLogRoot] {
         var seen = Set<String>()
-        return [".local/share/gentle-shell/install/agent/sessions", ".gentle-shell/agent/sessions", ".pi/agent/sessions"]
-            .map { AgentLogRoot(provider: .pi, url: canonical(home.appending(path: $0, directoryHint: .isDirectory))) }
-            .filter { seen.insert($0.url.path).inserted }
+        return [
+            ".local/share/gentle-shell/install/agent/sessions",
+            ".local/share/gentle-shell/install/agent/gentle-agents/sessions",
+            ".gentle-shell/agent/sessions",
+            ".gentle-shell/agent/gentle-agents/sessions",
+            ".pi/agent/sessions",
+            ".pi/agent/gentle-agents/sessions",
+        ]
+        .map { AgentLogRoot(provider: .pi, url: canonical(home.appending(path: $0, directoryHint: .isDirectory))) }
+        .filter { seen.insert($0.url.path).inserted }
     }
 
     /// The path the file system reports for `url`; the path as given while
@@ -787,7 +796,8 @@ final class AgentLogCursor {
     let cursorAccess: CursorTranscriptAccess?
     /// Subagents report to a turn another file tracks.
     var tracksTurns: Bool {
-        provider == .claude ? parent == nil : (provider == .codex ? !state.codexSubagent : true)
+        if provider.isPi { return false }
+        return provider == .claude ? parent == nil : (provider == .codex ? !state.codexSubagent : true)
     }
     /// The session log a Claude subagent works for.
     let parent: String?

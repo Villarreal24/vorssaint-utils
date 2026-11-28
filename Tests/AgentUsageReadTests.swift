@@ -62,7 +62,8 @@ enum AgentUsageReadTests {
 
     enum NotchAgentSupport {
         static let idleTurn: TimeInterval = 120
-        static func dailyBudget() -> Double? { nil }
+        static var budget: Double?
+        static func dailyBudget() -> Double? { budget }
     }
 
     class Fixture {
@@ -175,7 +176,7 @@ enum AgentUsageReadTests {
                 case .opencode: entries += AgentLogParser.parseOpenCode(line, state: &cursor.state, now: now)
                 case .copilot: entries += AgentLogParser.parseCopilot(line, state: &cursor.state, now: now)
                 case .cursor: entries += AgentLogParser.parseCursor(line, state: &cursor.state, now: now)
-                case .pi: entries += PiReader().parse(line, state: &cursor.state, now: now)
+                case .pi, .piCodex: entries += PiReader(provider: provider).parse(line, state: &cursor.state, now: now)
                 }
             }
             if provider == .copilot {
@@ -530,5 +531,50 @@ enum AgentUsageReadTests {
         empty.start(session: 1, providers: Set(AgentProvider.allCases), cancellation: Cancellation())
         suite.expect(empty.publications.count == 1 && empty.snapshot.loaded && empty.snapshot.seen.isEmpty,
                      "a completed pass with genuinely no history leaves the loading state")
+
+        // Mixed Pi + gentle-agents logs only store enabled target providers and
+        // never let a disabled provider trip the startup daily budget.
+        let piHome = folder.appending(path: "pi-toggle-home")
+        let piMain = piHome.appending(path: ".pi/agent/sessions/proj/main.jsonl")
+        let piSub = piHome.appending(path: ".pi/agent/gentle-agents/sessions/sub.jsonl")
+        let piDisabledOnly = piHome.appending(path: ".pi/agent/sessions/proj/claude-only.jsonl")
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let ts = iso.string(from: Date())
+        let sessionHeader = #"{"type":"session","version":3,"id":"p1","timestamp":"\#(ts)","cwd":"/Users/me/code/app"}"#
+        let claudeLine = #"{"type":"message","id":"m1","timestamp":"\#(ts)","message":{"role":"assistant","provider":"anthropic","model":"claude-sonnet-5-5","usage":{"input":10,"output":20,"cacheRead":0,"cacheWrite":0,"cost":{"total":50.0}},"responseId":"resp_c1"}}"#
+        let codexLine = #"{"type":"message","id":"m2","timestamp":"\#(ts)","message":{"role":"assistant","provider":"openai","model":"gpt-6.2-sol","usage":{"input":100,"output":50,"cacheRead":1000,"cacheWrite":0,"cost":{"total":6.0}},"responseId":"resp_o1"}}"#
+        let subLine = #"{"type":"message","id":"m3","timestamp":"\#(ts)","message":{"role":"assistant","provider":"openai-codex","model":"gpt-6-luna","usage":{"input":50,"output":20,"cacheRead":500,"cacheWrite":0,"cost":{"total":0.5}},"responseId":"resp_o2"}}"#
+        do {
+            for (file, lines) in [(piMain, [sessionHeader, claudeLine, codexLine]),
+                                  (piSub, [sessionHeader, subLine]),
+                                  (piDisabledOnly, [sessionHeader, claudeLine])] {
+                try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data((lines.joined(separator: "\n") + "\n").utf8).write(to: file)
+            }
+        } catch { suite.expect(false, "the Pi toggle fixture writes its logs: \(error)"); return }
+
+        NotchAgentSupport.budget = 10.0
+        defer { NotchAgentSupport.budget = nil }
+
+        let codexOnly = Host()
+        codexOnly.home = piHome
+        codexOnly.start(session: 1, providers: [.codex, .piCodex], cancellation: Cancellation())
+        suite.expect(codexOnly.store.records.count == 2
+                     && codexOnly.store.records.allSatisfy { $0.provider == .piCodex }
+                     && abs(codexOnly.snapshot.usage(.today).total.cost - 6.5) < 1e-9
+                     && codexOnly.budgetDay == nil,
+                     "with Claude off, Anthropic Pi entries never enter the store or trip the daily budget")
+        let claudeOnlyRead = codexOnly.read(piDisabledOnly.path, provider: .pi)
+        suite.expect(!claudeOnlyRead, "reading a Pi log with only disabled-provider replies reports no change")
+
+        let claudeOnly = Host()
+        claudeOnly.home = piHome
+        claudeOnly.start(session: 2, providers: [.claude, .pi], cancellation: Cancellation())
+        suite.expect(claudeOnly.store.records.count == 1
+                     && claudeOnly.store.records.allSatisfy { $0.provider == .pi }
+                     && abs(claudeOnly.snapshot.usage(.today).total.cost - 50.0) < 1e-9
+                     && claudeOnly.budgetDay != nil,
+                     "with Codex off, only Anthropic Pi entries enter the store and count toward the daily budget")
     }
 }

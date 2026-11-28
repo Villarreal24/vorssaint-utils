@@ -7,11 +7,15 @@ import Foundation
 /// product names and stay untranslated.
 enum AgentProvider: String, CaseIterable, Identifiable, Codable {
     case claude, codex, opencode, copilot, cursor
-    /// Pi sessions, read only while Claude is on. Their Anthropic usage counts
-    /// with Claude's API value; they have no card, limits or turns of their own.
-    case pi
+    /// Pi sessions, read while Claude or Codex is on. Anthropic usage counts
+    /// with Claude's API value; OpenAI/Codex usage counts with Codex's API value.
+    /// Neither has a card, limits or turns of their own.
+    case pi, piCodex
 
     var id: String { rawValue }
+
+    /// Whether this provider is a synthetic Pi sub-provider that rolls into another agent's card.
+    var isPi: Bool { self == .pi || self == .piCodex }
 
     var displayName: String {
         switch self {
@@ -20,7 +24,7 @@ enum AgentProvider: String, CaseIterable, Identifiable, Codable {
         case .opencode: return "OpenCode"
         case .copilot: return "GitHub Copilot"
         case .cursor: return "Cursor"
-        case .pi: return "Pi"
+        case .pi, .piCodex: return "Pi"
         }
     }
 
@@ -32,28 +36,47 @@ enum AgentProvider: String, CaseIterable, Identifiable, Codable {
         case .copilot: return "infinity"
         case .cursor: return "cursorarrow"
         case .pi: return "sparkle"
+        case .piCodex: return "chevron.left.forwardslash.chevron.right"
         }
     }
 
     /// Whether the provider records a plan allowance in its local logs.
-    var reportsLimits: Bool { self != .copilot && self != .cursor && self != .pi }
+    var reportsLimits: Bool { self != .copilot && self != .cursor && !isPi }
 
     /// The harness row this provider's usage has in Harnesses; nil for agents
     /// that row does not cover.
     var harnessName: String? {
         switch self {
         case .claude: return "Claude Code"
-        case .pi: return "Pi"
+        case .codex: return "Codex"
+        case .pi, .piCodex: return "Pi"
+        default: return nil
+        }
+    }
+
+    /// Stable grouping key for the Harnesses card so Pi's Anthropic and Codex
+    /// usage combine into one Pi row alongside Claude Code and Codex.
+    var harnessKey: String? {
+        switch self {
+        case .claude: return "claude"
+        case .codex: return "codex"
+        case .pi, .piCodex: return "pi"
         default: return nil
         }
     }
 
     /// The agent whose card shows this provider's usage.
-    var card: AgentProvider { self == .pi ? .claude : self }
+    var card: AgentProvider {
+        switch self {
+        case .pi: return .claude
+        case .piCodex: return .codex
+        default: return self
+        }
+    }
 
     /// Whether the provider's own logs record what a response cost, which
     /// then outranks the list price.
-    var recordsCost: Bool { self == .opencode || self == .pi }
+    var recordsCost: Bool { self == .opencode || isPi }
 }
 
 /// Token counts in the shape both logs can be reduced to. `input` excludes

@@ -62,7 +62,7 @@ struct AgentPeriodUsage: Equatable {
     var byProvider: [AgentProvider: AgentTotals] = [:]
     var models: [AgentShare] = []
     var projects: [AgentShare] = []
-    /// Claude Code and Pi apart, which the other rows combine under Claude.
+    /// Claude Code, Codex and Pi apart, which the other rows combine under their agent cards.
     var harnesses: [AgentShare] = []
 
     /// Whether every recorded usage entry in the period could be priced.
@@ -238,8 +238,8 @@ enum AgentUsageSummary {
         let lastDay = starts.count - 1
 
         for record in records where providers.contains(record.provider) {
-            // Pi's usage counts with Claude's spending and history, but never
-            // with what describes the Claude account or what is happening now.
+            // Pi's usage counts with Claude's or Codex's spending and history,
+            // but never with what describes the account or what is happening now.
             let shown = record.provider.card
             let owned = record.provider == shown
             snapshot.seen.insert(shown)
@@ -279,9 +279,10 @@ enum AgentUsageSummary {
                         id: record.project, name: record.project, provider: nil, totals: AgentTotals())]
                         .totals.add(record)
                 }
-                if let harness = record.provider.harnessName {
-                    harnesses[period, default: [:]][record.provider.rawValue, default: AgentShare(
-                        id: "harness:" + record.provider.rawValue, name: harness, provider: record.provider,
+                if let harness = record.provider.harnessName, let harnessKey = record.provider.harnessKey {
+                    let harnessProvider: AgentProvider = record.provider.isPi ? .pi : record.provider
+                    harnesses[period, default: [:]][harnessKey, default: AgentShare(
+                        id: "harness:" + harnessKey, name: harness, provider: harnessProvider,
                         totals: AgentTotals())].totals.add(record)
                 }
             }
@@ -470,7 +471,7 @@ final class AgentUsageSummaryCache {
 
     private func isRecent(_ record: AgentUsageRecord, now: Date) -> Bool {
         guard providers.contains(record.provider) else { return false }
-        guard record.provider != .pi else { return false }
+        guard !record.provider.isPi else { return false }
         return record.provider == .claude
             ? record.date > now.addingTimeInterval(-AgentUsageSummary.blockHistory)
             : record.date >= now.addingTimeInterval(-AgentUsageSummary.burnWindow)
@@ -512,9 +513,10 @@ final class AgentUsageSummaryCache {
                 projects[period, default: [:]][record.project, default: AgentShare(
                     id: record.project, name: record.project, provider: nil, totals: AgentTotals())].totals += delta
             }
-            if let harness = record.provider.harnessName {
-                harnesses[period, default: [:]][record.provider.rawValue, default: AgentShare(
-                    id: "harness:" + record.provider.rawValue, name: harness, provider: record.provider,
+            if let harness = record.provider.harnessName, let harnessKey = record.provider.harnessKey {
+                let harnessProvider: AgentProvider = record.provider.isPi ? .pi : record.provider
+                harnesses[period, default: [:]][harnessKey, default: AgentShare(
+                    id: "harness:" + harnessKey, name: harness, provider: harnessProvider,
                     totals: AgentTotals())].totals += delta
             }
         }

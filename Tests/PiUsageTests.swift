@@ -3,8 +3,8 @@
 
 import Foundation
 
-/// Pi and Gentle-Pi usage counts with Claude's API value, history and models,
-/// and with nothing that describes the Claude account.
+/// Pi, Gentle-Pi and Gentle-Agents usage counts with Claude's or Codex's API
+/// value, history and models, and with nothing that describes those accounts.
 enum PiUsageTests {
     private static let now = AgentTimestamp.parse("2026-11-23T18:00:00.000Z")!
     private static var calendar: Calendar {
@@ -42,8 +42,17 @@ enum PiUsageTests {
                     provider: .claude, tracksTurns: true, modified: now, now: now)
     }
 
-    private static func snapshot(_ store: AgentUsageStore) -> AgentUsageSnapshot {
-        store.snapshot(plans: [:], providers: [.claude, .pi], now: now, calendar: calendar)
+    private static func codex(_ store: AgentUsageStore, key: String, model: String, cost: Double, output: Int, at date: Date? = nil) {
+        let tokens = AgentTokens(input: 20, cacheWrite: 0, cacheRead: 100, output: output)
+        let record = AgentUsageRecord(provider: .codex, date: date ?? now.addingTimeInterval(-3 * 3600), model: model,
+                                      project: "shop", session: "x1", tokens: tokens, cost: cost, savings: 0)
+        store.apply([.usage(key: key, record: record, billable: AgentBillable(tokens: tokens))], file: "/codex/x1.jsonl",
+                    provider: .codex, tracksTurns: true, modified: now, now: now)
+    }
+
+    private static func snapshot(_ store: AgentUsageStore,
+                                 providers: Set<AgentProvider> = [.claude, .pi]) -> AgentUsageSnapshot {
+        store.snapshot(plans: [:], providers: providers, now: now, calendar: calendar)
     }
 
     static func run(_ suite: TestSuite) {
@@ -127,10 +136,94 @@ enum PiUsageTests {
 
         // Other providers and empty replies are not counted.
         let skipped = AgentUsageStore()
-        parse([header, message(id: "x1", response: "r", provider: "openai"),
+        parse([header, message(id: "x1", response: "r", provider: "google"),
+               message(id: "x1b", response: "rb", provider: "unknown"),
                message(id: "x2", response: "r2", input: 0, output: 0, read: 0, write: 0, cost: #""cost":{"total":0}"#)],
               into: skipped, file: "/pi/s.jsonl", state: &state)
-        suite.expect(skipped.records.isEmpty, "only billed Anthropic replies count")
+        suite.expect(skipped.records.isEmpty, "only billed Anthropic and OpenAI/Codex replies count")
+
+        // Codex + Gentle-Shell (openai & openai-codex) + Gentle-Agents subagents.
+        let codexStore = AgentUsageStore()
+        codex(codexStore, key: "codex:cli:1", model: "gpt-6-luna", cost: 0.45, output: 200)
+        var mainState = AgentLogState()
+        parse([header,
+               message(id: "g1", response: "resp_1", model: "gpt-6.2-sol", input: 565, output: 211, read: 217_344, write: 0,
+                       cost: #""cost":{"total":6.0}"#, provider: "openai"),
+               message(id: "g2", response: "resp_2", model: "gpt-6.2-sol", input: 400, output: 150, read: 100_000, write: 0,
+                       cost: #""cost":{"total":1.2}"#, provider: "openai-codex")],
+              into: codexStore, file: "/pi/sessions/main.jsonl", state: &mainState)
+        var subState = AgentLogState()
+        parse([#"{"type":"session","version":3,"id":"sub-1","timestamp":"2026-11-23T14:30:00.000Z","cwd":"/Users/me/code/shop"}"#,
+               message(id: "s1", response: "resp_sub_1", model: "gpt-6-luna", input: 19_184, output: 1452, read: 11_264, write: 0,
+                       cost: #""cost":{"total":0.35}"#, provider: "openai")],
+              into: codexStore, file: "/pi/gentle-agents/sessions/sub.jsonl", state: &subState)
+        let codexToday = snapshot(codexStore, providers: [.codex, .piCodex]).usage(.today)
+        suite.expect(close(codexToday.total.cost, 8.0),
+                     "Codex CLI, Gentle-Shell main sessions and subagents add up to one Codex API value: \(codexToday.total.cost)")
+        suite.expect(codexToday.byProvider[.codex].map { close($0.cost, 8.0) } == true && codexToday.byProvider[.piCodex] == nil,
+                     "Pi Codex usage shows under Codex's card, not as an agent of its own")
+        suite.expect(snapshot(codexStore, providers: [.codex, .piCodex]).days.last?.byProvider[.codex].map { close($0.cost, 8.0) } == true,
+                     "the trend counts Pi Codex usage with Codex")
+        suite.expect(codexToday.models.first { $0.name == AgentPricing.displayName("gpt-6.2-sol") }
+                        .map { close($0.totals.cost, 7.2) } == true,
+                     "GPT-6.2 Sol combines openai and openai-codex replies from Pi")
+        suite.expect(codexToday.models.first { $0.name == AgentPricing.displayName("gpt-6-luna") }
+                        .map { close($0.totals.cost, 0.8) } == true,
+                     "GPT-6 Luna combines Codex CLI and gentle-agents subagents into one model row")
+        suite.expect(codexToday.harnesses.map(\.name).sorted() == ["Codex", "Pi"],
+                     "Harnesses lists Codex and Pi apart: \(codexToday.harnesses.map(\.name))")
+        suite.expect(codexToday.harnesses.first { $0.name == "Codex" }.map { close($0.totals.cost, 0.45) } == true
+                     && codexToday.harnesses.first { $0.name == "Pi" }.map { close($0.totals.cost, 7.55) } == true,
+                     "Harnesses splits Codex CLI ($0.45) and Pi/Gentle-Shell ($7.55) accurately")
+
+        // Mixed file with Anthropic + OpenAI/Codex respects independent Claude and Codex toggles,
+        // and combines both Pi streams into one Pi row in Harnesses when both are on.
+        let combined = AgentUsageStore()
+        claude(combined, key: "claude:m:1", model: "claude-sonnet-5-5", cost: 2.0, output: 100)
+        codex(combined, key: "codex:m:1", model: "gpt-6-luna", cost: 0.5, output: 100)
+        var mixedState = AgentLogState()
+        parse([header,
+               message(id: "ma", response: "resp_ma", model: "claude-sonnet-5-5", cost: #""cost":{"total":1.0}"#, provider: "anthropic"),
+               message(id: "mo", response: "resp_mo", model: "gpt-6.2-sol", cost: #""cost":{"total":3.0}"#, provider: "openai")],
+              into: combined, file: "/pi/mixed.jsonl", state: &mixedState)
+        let codexOnlySnap = snapshot(combined, providers: [.codex, .piCodex])
+        suite.expect(close(codexOnlySnap.usage(.today).total.cost, 3.5) && !codexOnlySnap.seen.contains(.claude),
+                     "with Claude off and Codex on, only Codex and Pi Codex usage count")
+        let claudeOnlySnap = snapshot(combined, providers: [.claude, .pi])
+        suite.expect(close(claudeOnlySnap.usage(.today).total.cost, 3.0) && !claudeOnlySnap.seen.contains(.codex),
+                     "with Codex off and Claude on, only Claude and Pi Anthropic usage count")
+        let allSnap = snapshot(combined, providers: [.claude, .codex, .pi, .piCodex]).usage(.today)
+        suite.expect(allSnap.harnesses.map(\.name).sorted() == ["Claude Code", "Codex", "Pi"]
+                     && allSnap.harnesses.first { $0.name == "Pi" }.map { close($0.totals.cost, 4.0) } == true
+                     && close(allSnap.harnesses.reduce(0.0) { $0 + $1.totals.cost }, 6.5),
+                     "Harnesses combines Pi Anthropic and Pi Codex into one Pi row alongside Claude Code and Codex")
+
+        // Pi Codex leaves Codex's burn rate, activity, live turns and limits alone.
+        let codexAlone = AgentUsageStore()
+        codex(codexAlone, key: "codex:n:1", model: "gpt-6-luna", cost: 0.45, output: 100)
+        let codexBefore = snapshot(codexAlone, providers: [.codex, .piCodex])
+        let codexMixed = AgentUsageStore()
+        codex(codexMixed, key: "codex:n:1", model: "gpt-6-luna", cost: 0.45, output: 100)
+        var recentCodexState = AgentLogState()
+        parse([header, message(id: "nc1", response: "nc1", model: "gpt-6.2-sol", at: "2026-11-23T17:50:00.000Z",
+                               cost: #""cost":{"total":2.5}"#, provider: "openai")],
+              into: codexMixed, file: "/pi/nc.jsonl", state: &recentCodexState)
+        let codexAfter = snapshot(codexMixed, providers: [.codex, .piCodex])
+        suite.expect(codexBefore.burnRate == codexAfter.burnRate && codexBefore.lastActivity == codexAfter.lastActivity
+                     && codexBefore.live == codexAfter.live && codexBefore.limits == codexAfter.limits,
+                     "Pi Codex leaves Codex burn rate, activity, live turns and limits alone")
+
+        // Archive round-trip preserves Pi Codex recorded costs across repricing.
+        let savedCodex = AgentUsageArchive.encode(.init(providers: [.codex, .piCodex], store: codexStore.saved, cursors: []), build: "1.0-1")
+        let restoredCodex = AgentUsageArchive.decode(savedCodex, build: "1.0-1")
+        suite.expect(restoredCodex != nil && restoredCodex?.store == codexStore.saved, "Pi Codex records survive the archive round trip")
+        if let restoredCodex {
+            let resumedCodex = AgentUsageStore(saved: restoredCodex.store)
+            resumedCodex.reprice()
+            let piCodexCost = resumedCodex.records.filter { $0.provider == .piCodex }.reduce(0.0) { $0 + ($1.cost ?? 0) }
+            suite.expect(close(piCodexCost, 7.55) && resumedCodex.records.filter { $0.provider == .piCodex }.allSatisfy(\.reportedCost),
+                         "repricing after relaunch keeps Pi Codex recorded costs: \(piCodexCost)")
+        }
 
         // Costs: recorded wins; missing or invalid falls back to the catalog, then to partial USD.
         let costs = AgentUsageStore()
@@ -216,18 +309,37 @@ enum PiUsageTests {
                      && incremental.records.allSatisfy { $0.project == "shop" && $0.session == "pi-session-1" },
                      "appended replies are read once with the session's folder")
 
-        // Roots: the three default folders, each read only when Claude is on.
+        // Roots: the six default folders (sessions + gentle-agents/sessions),
+        // read when Claude or Codex is on.
         let home = URL(fileURLWithPath: "/tmp/vorss-home-none")
         let roots = AgentLogRoot.piRoots(home: home).map { $0.url.path }
-        suite.expect(roots.count == 3 && roots[0].hasSuffix(".local/share/gentle-shell/install/agent/sessions")
-                     && roots[1].hasSuffix(".gentle-shell/agent/sessions") && roots[2].hasSuffix(".pi/agent/sessions"),
-                     "Gentle-Pi and Pi session folders are the only ones read: \(roots)")
+        suite.expect(roots.count == 6
+                     && roots[0].hasSuffix(".local/share/gentle-shell/install/agent/sessions")
+                     && roots[1].hasSuffix(".local/share/gentle-shell/install/agent/gentle-agents/sessions")
+                     && roots[2].hasSuffix(".gentle-shell/agent/sessions")
+                     && roots[3].hasSuffix(".gentle-shell/agent/gentle-agents/sessions")
+                     && roots[4].hasSuffix(".pi/agent/sessions")
+                     && roots[5].hasSuffix(".pi/agent/gentle-agents/sessions"),
+                     "Gentle-Pi, Gentle-Agents and Pi session folders are all read: \(roots)")
+        suite.expect(AgentLogRoot.all(home: home, providers: [.codex, .piCodex]).contains { $0.provider == .pi },
+                     "Pi roots are discovered when Codex is on even with Claude off")
         let domain = "com.vorssaint.tests.pi-usage.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: domain)!
         defer { defaults.removePersistentDomain(forName: domain) }
-        suite.expect(NotchAgentSupport.readers(in: defaults).contains(.pi) && !NotchAgentSupport.providers(in: defaults).contains(.pi),
-                     "Pi is read with Claude but has no switch of its own")
+        suite.expect(NotchAgentSupport.readers(in: defaults).contains(.pi)
+                     && NotchAgentSupport.readers(in: defaults).contains(.piCodex)
+                     && !NotchAgentSupport.providers(in: defaults).contains(.pi)
+                     && !NotchAgentSupport.providers(in: defaults).contains(.piCodex),
+                     "Pi follows Claude and Codex but has no switch of its own")
         defaults.set(false, forKey: DefaultsKey.notchAgentsClaude)
-        suite.expect(!NotchAgentSupport.readers(in: defaults).contains(.pi), "Pi is not read once Claude is off")
+        suite.expect(!NotchAgentSupport.readers(in: defaults).contains(.pi)
+                     && NotchAgentSupport.readers(in: defaults).contains(.piCodex),
+                     "turning Claude off stops Pi Anthropic while keeping Pi Codex")
+        suite.expect(NotchAgentSupport.tiles(cards: [.harnesses], providers: [.codex]).map(\.card) == [.harnesses]
+                     && NotchAgentSupport.tiles(cards: [.harnesses], providers: [.copilot]).isEmpty,
+                     "Harnesses stays visible while Claude or Codex is on")
+        defaults.set(false, forKey: DefaultsKey.notchAgentsCodex)
+        suite.expect(!NotchAgentSupport.readers(in: defaults).contains(.piCodex),
+                     "Pi Codex is not read once Codex is off")
     }
 }
