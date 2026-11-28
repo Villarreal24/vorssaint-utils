@@ -11,6 +11,7 @@ enum AntigravityUsageTests {
         geminiPricing(suite)
         sqliteAndProtobufReader(suite)
         discoveryPollingAndArchive(suite)
+        settingsAndUITiles(suite)
     }
 
     private static func geminiPricing(_ suite: TestSuite) {
@@ -380,5 +381,27 @@ enum AntigravityUsageTests {
         let archive = AgentUsageArchive.Contents(providers: [.antigravity, .codex], store: AgentUsageStore.Saved(), cursors: [])
         let decoded = AgentUsageArchive.decode(AgentUsageArchive.encode(archive, build: "1.0-1"), build: "1.0-1")
         suite.expect(decoded?.providers == [.antigravity, .codex], "archive round-trips .antigravity provider set")
+    }
+
+    private static func settingsAndUITiles(_ suite: TestSuite) {
+        suite.expect(Defaults.registeredDefaults[DefaultsKey.notchAgentsAntigravity] as? Bool == true,
+                     "Antigravity provider defaults to enabled")
+        let domain = "vorss.tests.antigravity.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: domain)!
+        defer { defaults.removePersistentDomain(forName: domain) }
+        suite.expect(NotchAgentSupport.providers(in: defaults).contains(.antigravity)
+                        && NotchAgentSupport.readers(in: defaults).contains(.antigravity),
+                     "enabled Antigravity appears in providers and readers")
+        defaults.set(false, forKey: DefaultsKey.notchAgentsAntigravity)
+        suite.expect(!NotchAgentSupport.providers(in: defaults).contains(.antigravity)
+                        && !NotchAgentSupport.readers(in: defaults).contains(.antigravity),
+                     "disabled Antigravity leaves providers and readers")
+
+        let tiles = NotchAgentSupport.tiles(cards: [.limits, .spend, .trend, .models, .projects, .live],
+                                            providers: [.antigravity])
+        suite.expect(tiles.contains(NotchAgentTile(card: .limits, provider: .antigravity))
+                        && tiles.contains(NotchAgentTile(card: .spend, provider: nil))
+                        && tiles.contains(NotchAgentTile(card: .models, provider: nil)),
+                     "Antigravity gets its own card alongside Spend, Trend, Models, Projects and Live")
     }
 }
