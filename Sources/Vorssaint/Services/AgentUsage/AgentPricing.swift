@@ -92,6 +92,8 @@ struct AgentPriceList: Equatable {
     let usOnlyMultiplier: Double
     /// These trailing Codex entries carry explicit tier availability. Older lists omit the section.
     var tieredModelCount: Int?
+    /// Google Gemini API models used by Antigravity. Optional in upstream lists.
+    var gemini: [Model] = []
 
     static let empty = AgentPriceList(updated: .distantPast, claude: [], codex: [], claudePlans: [], codexPlans: [],
                                       webSearch: 0, usOnlyMultiplier: 1)
@@ -110,9 +112,15 @@ struct AgentPriceList: Equatable {
         let tiered = codex["tieredModels"] as? [[String: Any]]
         guard codex["tieredModels"] == nil || tiered != nil,
               let codexModels = models(regular, prefix: nil, tiered: tiered ?? []) else { return nil }
+        var geminiModels: [Model] = []
+        if let rawGemini = json["gemini"] {
+            guard let gemini = rawGemini as? [String: Any],
+                  let decoded = models(gemini["models"], prefix: "gemini-") else { return nil }
+            geminiModels = decoded
+        }
         return AgentPriceList(updated: updated, claude: claudeModels, codex: codexModels,
                               claudePlans: claudePlans, codexPlans: codexPlans, webSearch: webSearch,
-                              usOnlyMultiplier: usOnly, tieredModelCount: tiered?.count)
+                              usOnlyMultiplier: usOnly, tieredModelCount: tiered?.count, gemini: geminiModels)
     }
 
     /// The newer of the list inside the app and the last one downloaded. On
@@ -130,6 +138,9 @@ struct AgentPriceList: Equatable {
             guard regular.count + count <= maximumModels else { return downloaded }
             downloaded.codex = regular + tiered
             downloaded.tieredModelCount = count
+        }
+        if downloaded.gemini.isEmpty, !shipped.gemini.isEmpty {
+            downloaded.gemini = shipped.gemini
         }
         return downloaded
     }
@@ -247,6 +258,7 @@ enum AgentPricing {
     static func normalized(_ model: String) -> String {
         var id = model.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         if let range = id.range(of: "claude-") { id = String(id[range.lowerBound...]) }
+        else if let range = id.range(of: "gemini-") { id = String(id[range.lowerBound...]) }
         // Copilot names Claude point releases with a dot where Anthropic's
         // own logs and the public price list use a dash.
         if id.hasPrefix("claude-") { id = id.replacingOccurrences(of: ".", with: "-") }
@@ -254,7 +266,26 @@ enum AgentPricing {
         for marker in ["@", "["] {
             if let index = id.firstIndex(of: Character(marker)) { id = String(id[..<index]) }
         }
+        if id.hasPrefix("gemini-") {
+            id = normalizeGeminiVersion(id)
+        }
         return id
+    }
+
+    /// Converts experimental "gemini-3p7-..." spellings into "gemini-3.7-...".
+    private static func normalizeGeminiVersion(_ id: String) -> String {
+        let chars = Array(id)
+        var out: [Character] = []
+        out.reserveCapacity(chars.count)
+        for index in chars.indices {
+            if chars[index] == "p", index > 0, index + 1 < chars.count,
+               chars[index - 1].isNumber, chars[index + 1].isNumber {
+                out.append(".")
+            } else {
+                out.append(chars[index])
+            }
+        }
+        return String(out)
     }
 
     /// Words that make a variant a model of its own, with its own price.
@@ -265,7 +296,7 @@ enum AgentPricing {
     /// never inherits the price of the version it extends.
     static func price(for model: String, in list: AgentPriceList = AgentPricing.list) -> AgentPrice? {
         let id = normalized(model)
-        let table = id.hasPrefix("claude-") ? list.claude : list.codex
+        let table = id.hasPrefix("claude-") ? list.claude : id.hasPrefix("gemini-") ? list.gemini : list.codex
         guard let match = table.filter({ matches(id, family: $0.id) })
             .max(by: { $0.id.count < $1.id.count }) else { return nil }
         // A smaller, larger or specialized sibling the list does not name is
@@ -342,6 +373,16 @@ enum AgentPricing {
             let version = versions.joined(separator: ".")
             let name = [words.first?.capitalized ?? "", version] + words.dropFirst().map(\.capitalized)
             return name.filter { !$0.isEmpty }.joined(separator: " ")
+        }
+        if id.hasPrefix("gemini-") {
+            let family = id.split(separator: ":", maxSplits: 1).first.map(String.init) ?? id
+            var parts = family.dropFirst(7).split(separator: "-").map(String.init)
+            let tags: Set<String> = ["high", "medium", "low", "n", "trial", "tiered", "preview", "exp",
+                                     "safety", "le", "c", "latest", "customtools", "thinking"]
+            parts.removeAll { $0.count >= 6 && $0.allSatisfy(\.isNumber) }
+            parts.removeAll { tags.contains($0) }
+            guard !parts.isEmpty else { return "Gemini" }
+            return (["Gemini"] + parts.map { $0.first?.isNumber == true ? $0 : $0.capitalized }).joined(separator: " ")
         }
         guard id.hasPrefix("gpt-") else { return id }
         var parts = id.dropFirst(4).split(separator: "-").map(String.init)
