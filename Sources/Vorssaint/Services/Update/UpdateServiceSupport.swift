@@ -16,6 +16,25 @@ enum UpdateServiceSupport {
         return actual == expectedHex.lowercased()
     }
 
+    /// Fork protection: surface upstream releases for manual rebase without
+    /// offering or executing in-app downloads that would overwrite this build.
+    static func notifyOnly(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: DefaultsKey.updateNotifyOnly) as? Bool ?? true
+    }
+
+    static func allowsInAppInstall(isDeveloperBuild: Bool, notifyOnly: Bool) -> Bool {
+        !isDeveloperBuild && !notifyOnly
+    }
+
+    static func releasePageURL(repository: String = "vorssaint/vorssaint-utils", tagName: String) -> URL? {
+        let trimmed = tagName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else {
+            return URL(string: "https://github.com/\(repository)/releases")
+        }
+        return URL(string: "https://github.com/\(repository)/releases/tag/\(encoded)")
+    }
+
     // MARK: - Pre-release Identifier
 
     enum PrereleaseIdentifier: Comparable, Equatable, CustomStringConvertible {

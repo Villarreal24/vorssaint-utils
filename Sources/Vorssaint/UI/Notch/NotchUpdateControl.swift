@@ -16,12 +16,15 @@ struct NotchUpdateControl: View {
         case let .available(version):
             let tint: Color = UpdateServiceSupport.SemanticVersion(raw: version)?.isPrerelease == true ? .orange : .blue
             let title = "\(l10n.s.updateBannerTitle), \(l10n.s.versionPrefix) \(version)"
+            let icon = updates.notifyOnly ? "bell.badge.fill" : "arrow.down.circle.fill"
+            let labelText = updates.notifyOnly ? "v\(version)" : l10n.s.updateBannerAction
+            let hintText = updates.notifyOnly ? l10n.s.tabReleaseNotes : l10n.s.updateBannerAction
             Button(action: action) {
                 Group {
                     if compact {
-                        Image(systemName: "arrow.down.circle.fill")
+                        Image(systemName: icon)
                     } else {
-                        Label(l10n.s.updateBannerAction, systemImage: "arrow.down.circle.fill")
+                        Label(labelText, systemImage: icon)
                     }
                 }
                 .font(.system(size: 11, weight: .semibold))
@@ -34,7 +37,7 @@ struct NotchUpdateControl: View {
             .fixedSize()
             .help(title)
             .accessibilityLabel(title)
-            .accessibilityHint(l10n.s.updateBannerAction)
+            .accessibilityHint(hintText)
         case let .downloading(progress):
             progressIndicator(title: l10n.s.updateDownloading, fraction: progress)
         case .installing:

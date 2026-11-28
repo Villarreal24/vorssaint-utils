@@ -668,7 +668,7 @@ struct UpdatesView: View {
                 .disabled(isBusy)
 
                 if case .available = updates.state {
-                    Button(l10n.s.updateInstallButton) {
+                    Button(updates.notifyOnly ? l10n.s.tabReleaseNotes : l10n.s.updateInstallButton) {
                         appDelegate()?.showUpdatePreview()
                     }
                     .buttonStyle(.borderedProminent)

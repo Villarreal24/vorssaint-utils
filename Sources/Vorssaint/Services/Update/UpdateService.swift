@@ -26,6 +26,8 @@ final class UpdateService: ObservableObject {
     /// Markdown release notes for the available update, shown in the pre-install
     /// preview. Set alongside `.available`; cleared otherwise.
     @Published private(set) var availableNotes: String?
+    /// GitHub release page for the available update, used in notify-only fork mode.
+    @Published private(set) var availableReleaseURL: URL?
 
     private let repository = "vorssaint/vorssaint-utils"
     private var downloadURL: URL?
@@ -43,6 +45,12 @@ final class UpdateService: ObservableObject {
             UserDefaults.standard.set(newValue, forKey: DefaultsKey.autoCheckUpdates)
             configureAutomaticChecks()
         }
+    }
+
+    /// Fork protection: surface upstream releases for manual rebase without
+    /// offering or executing in-app downloads that would overwrite this build.
+    var notifyOnly: Bool {
+        UpdateServiceSupport.notifyOnly()
     }
 
     var includeBetaUpdates: Bool {
@@ -133,6 +141,7 @@ final class UpdateService: ObservableObject {
                 self.lastChecked = Date()
                 guard let data, error == nil else {
                     self.availableNotes = nil
+                    self.availableReleaseURL = nil
                     self.state = .failed(error?.localizedDescription ?? "-")
                     return
                 }
@@ -148,6 +157,7 @@ final class UpdateService: ObservableObject {
 
                 guard !releases.isEmpty else {
                     self.availableNotes = nil
+                    self.availableReleaseURL = nil
                     self.state = .failed(error?.localizedDescription ?? "-")
                     return
                 }
@@ -170,9 +180,10 @@ final class UpdateService: ObservableObject {
                     includeBetas: self.includeBetaUpdates
                 ) {
                     let versionClean = chosen.tagName.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
-                    self.downloadURL = chosen.dmgURL
-                    self.downloadExpectedBytes = chosen.dmgExpectedBytes
+                    self.downloadURL = self.notifyOnly ? nil : chosen.dmgURL
+                    self.downloadExpectedBytes = self.notifyOnly ? nil : chosen.dmgExpectedBytes
                     self.availableNotes = ReleaseNotes.inAppUpdateNotes(from: chosen.body)
+                    self.availableReleaseURL = self.releasePageURL(tagName: chosen.tagName)
                     self.state = .available(version: versionClean)
                     // Notify once per distinct release, not on every hourly re-check.
                     if !manual, versionClean != self.notifiedVersion {
@@ -183,6 +194,7 @@ final class UpdateService: ObservableObject {
                     }
                 } else {
                     self.availableNotes = nil
+                    self.availableReleaseURL = nil
                     self.state = .upToDate
                 }
             }
@@ -203,10 +215,14 @@ final class UpdateService: ObservableObject {
         check(manual: false)
     }
 
+    func releasePageURL(tagName: String) -> URL? {
+        UpdateServiceSupport.releasePageURL(repository: repository, tagName: tagName)
+    }
+
     // MARK: - Download & install
 
     func downloadAndInstall() {
-        if AppInfo.isDeveloperBuild { return }  // never replace the local dev build over itself
+        guard UpdateServiceSupport.allowsInAppInstall(isDeveloperBuild: AppInfo.isDeveloperBuild, notifyOnly: notifyOnly) else { return }
         guard let downloadURL else { return }
         // Pre-flight BEFORE spending the download: a translocated app or one
         // running from a read-only volume (the mounted DMG) can never be

@@ -75,22 +75,26 @@ enum NotchUpdateTests {
         let samples: [UpdateService.State] = [.available(version: "3.4.0-beta.3"),
                                              .available(version: "3.4.0"), .downloading(progress: nil),
                                              .downloading(progress: 0.63), .installing]
-        for language in AppLanguage.allCases {
-            L10n.shared.language = language
-            for state in samples {
-                UpdateService.shared.state = state
-                for compact in [false, true] {
-                    let host = NSHostingView(rootView: NotchUpdateControl(action: {}, compact: compact)
-                        .environment(\.colorScheme, .dark))
-                    host.layoutSubtreeIfNeeded()
-                    let size = host.fittingSize
-                    let maximumWidth: CGFloat = compact ? wing - 44 : 150
-                    suite.expect(size.width.isFinite && size.width > 0 && size.width <= maximumWidth
-                           && size.height > 0 && size.height <= NotchLayout.headerHeight,
-                           "\(language.rawValue) update action and progress fit the \(compact ? "camera wing" : "full header") budget (\(size))")
+        for notifyOnly in [false, true] {
+            UpdateService.shared.notifyOnly = notifyOnly
+            for language in AppLanguage.allCases {
+                L10n.shared.language = language
+                for state in samples {
+                    UpdateService.shared.state = state
+                    for compact in [false, true] {
+                        let host = NSHostingView(rootView: NotchUpdateControl(action: {}, compact: compact)
+                            .environment(\.colorScheme, .dark))
+                        host.layoutSubtreeIfNeeded()
+                        let size = host.fittingSize
+                        let maximumWidth: CGFloat = compact ? wing - 44 : 150
+                        suite.expect(size.width.isFinite && size.width > 0 && size.width <= maximumWidth
+                               && size.height > 0 && size.height <= NotchLayout.headerHeight,
+                               "\(language.rawValue) update action (notifyOnly=\(notifyOnly)) and progress fit the \(compact ? "camera wing" : "full header") budget (\(size))")
+                    }
                 }
             }
         }
+        UpdateService.shared.notifyOnly = true
     }
 
     /// The narrowest trailing wing any preset or custom width leaves beside a

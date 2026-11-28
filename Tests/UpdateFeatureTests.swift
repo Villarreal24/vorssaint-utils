@@ -1353,6 +1353,26 @@ enum UpdateFeatureTests {
         // Defaults registered
         suite.expect(Defaults.registeredDefaults[DefaultsKey.includeBetaUpdates] as? Bool == false,
                "includeBetaUpdates defaults to false in registeredDefaults")
+        suite.expect(Defaults.registeredDefaults[DefaultsKey.updateNotifyOnly] as? Bool == true,
+               "updateNotifyOnly defaults to true in registeredDefaults on this fork")
+        suite.expect(UpdateServiceSupport.releasePageURL(tagName: "v3.4.6")?.absoluteString
+               == "https://github.com/vorssaint/vorssaint-utils/releases/tag/v3.4.6",
+               "releasePageURL builds the upstream GitHub release page link")
+        suite.expect(UpdateServiceSupport.releasePageURL(tagName: "")?.absoluteString
+               == "https://github.com/vorssaint/vorssaint-utils/releases",
+               "releasePageURL falls back to the releases index on an empty tag")
+        let notifyDefaults = UserDefaults(suiteName: "com.vorssaint.tests.notifyOnly")!
+        notifyDefaults.removePersistentDomain(forName: "com.vorssaint.tests.notifyOnly")
+        defer { notifyDefaults.removePersistentDomain(forName: "com.vorssaint.tests.notifyOnly") }
+        suite.expect(UpdateServiceSupport.notifyOnly(in: notifyDefaults),
+               "notifyOnly defaults to true when unset")
+        notifyDefaults.set(false, forKey: DefaultsKey.updateNotifyOnly)
+        suite.expect(!UpdateServiceSupport.notifyOnly(in: notifyDefaults),
+               "notifyOnly honors an explicit false override")
+        suite.expect(!UpdateServiceSupport.allowsInAppInstall(isDeveloperBuild: false, notifyOnly: true)
+               && !UpdateServiceSupport.allowsInAppInstall(isDeveloperBuild: true, notifyOnly: false)
+               && UpdateServiceSupport.allowsInAppInstall(isDeveloperBuild: false, notifyOnly: false),
+               "in-app download and install is blocked whenever notifyOnly or developer build is active")
 
         let testDefaults = UserDefaults(suiteName: "com.vorssaint.tests.betaActivation")!
         testDefaults.removePersistentDomain(forName: "com.vorssaint.tests.betaActivation")

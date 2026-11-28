@@ -2642,7 +2642,7 @@ struct UpdateBanner: View {
                 appDelegate()?.showUpdatePreview()
             } label: {
                 HStack(spacing: 9) {
-                    Image(systemName: "arrow.down.circle.fill")
+                    Image(systemName: updates.notifyOnly ? "bell.badge.fill" : "arrow.down.circle.fill")
                         .font(.system(size: 16))
                         .foregroundStyle(.white)
                     VStack(alignment: .leading, spacing: 1) {
@@ -2657,7 +2657,7 @@ struct UpdateBanner: View {
                             .foregroundStyle(.white.opacity(0.85))
                     }
                     Spacer()
-                    Text(l10n.s.updateBannerAction)
+                    Text(updates.notifyOnly ? l10n.s.tabReleaseNotes : l10n.s.updateBannerAction)
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(tintColor)
                         .padding(.horizontal, 10)

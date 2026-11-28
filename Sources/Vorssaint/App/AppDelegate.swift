@@ -2818,8 +2818,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
             window.makeKeyAndOrderFront(nil)
             return
         }
+        let notifyOnly = UpdateService.shared.notifyOnly
         // The panel stays open, so its banner shows the download's progress.
-        guard UserDefaults.standard.bool(forKey: DefaultsKey.showReleaseNotesBeforeUpdate) else {
+        guard notifyOnly || UserDefaults.standard.bool(forKey: DefaultsKey.showReleaseNotesBeforeUpdate) else {
             if AppInfo.isDeveloperBuild {
                 // The Developer build never installs; say so instead of
                 // ignoring the click.
@@ -2832,8 +2833,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         let host = NSHostingController(rootView: UpdatePreviewView(
             version: version,
             notes: UpdateService.shared.availableNotes,
+            notifyOnly: notifyOnly,
+            releaseURL: UpdateService.shared.availableReleaseURL
+                ?? UpdateService.shared.releasePageURL(tagName: "v\(version)"),
             onUpdate: { [weak self] in
                 self?.updatePreviewWindow?.close()
+                guard !notifyOnly else { return }
                 UpdateService.shared.downloadAndInstall()
             },
             onCancel: { [weak self] in

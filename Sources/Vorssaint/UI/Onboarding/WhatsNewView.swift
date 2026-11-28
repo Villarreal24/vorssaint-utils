@@ -12,6 +12,8 @@ import SwiftUI
 struct UpdatePreviewView: View {
     let version: String
     let notes: String?
+    var notifyOnly: Bool = false
+    var releaseURL: URL? = nil
     var onUpdate: () -> Void
     var onCancel: () -> Void
 
@@ -48,22 +50,35 @@ struct UpdatePreviewView: View {
             Divider()
 
             HStack(spacing: 12) {
-                Toggle(FeatureStrings.whatsNew(l10n.language).skipPreviewCheckbox, isOn: $skipNextTime)
-                    .toggleStyle(.checkbox)
-                    .fixedSize(horizontal: false, vertical: true)
+                if !notifyOnly {
+                    Toggle(FeatureStrings.whatsNew(l10n.language).skipPreviewCheckbox, isOn: $skipNextTime)
+                        .toggleStyle(.checkbox)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 Spacer(minLength: 8)
                 Button(l10n.s.uninstallerCancel) { onCancel() }
                     .keyboardShortcut(.cancelAction)
-                Button(l10n.s.updateInstallButton) {
-                    // Saved only on Update: ticking the box and then cancelling
-                    // must not turn the next update into a silent install.
-                    if skipNextTime {
-                        UserDefaults.standard.set(false, forKey: DefaultsKey.showReleaseNotesBeforeUpdate)
+                if notifyOnly {
+                    if let releaseURL {
+                        Button("GitHub") {
+                            NSWorkspace.shared.open(releaseURL)
+                            onCancel()
+                        }
+                        .keyboardShortcut(.defaultAction)
+                        .buttonStyle(.borderedProminent)
                     }
-                    onUpdate()
+                } else {
+                    Button(l10n.s.updateInstallButton) {
+                        // Saved only on Update: ticking the box and then cancelling
+                        // must not turn the next update into a silent install.
+                        if skipNextTime {
+                            UserDefaults.standard.set(false, forKey: DefaultsKey.showReleaseNotesBeforeUpdate)
+                        }
+                        onUpdate()
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
                 }
-                .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent)
             }
             .padding(16)
         }
