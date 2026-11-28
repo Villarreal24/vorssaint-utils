@@ -527,14 +527,17 @@ final class AgentUsageStore {
     var saved: Saved {
         var keys = [String](repeating: "", count: records.count)
         for (key, position) in index { keys[position] = key }
-        let kept = records.indices.filter { records[$0].provider != .opencode }.map {
+        let kept = records.indices.filter {
+            let provider = records[$0].provider
+            return provider != .opencode && provider != .antigravity
+        }.map {
             Saved.Record(key: keys[$0], record: records[$0], billable: billables[$0], sources: sources[$0])
         }
         return Saved(records: kept,
                      limits: limits.values.sorted { $0.provider.rawValue < $1.provider.rawValue },
                      codexPlan: codexPlan, codexPlanObserved: codexPlanObserved,
-                     turns: turns.values.filter { $0.provider != .opencode }.sorted { $0.id < $1.id },
-                     waiting: waiting.values.filter { $0.provider != .opencode }.sorted { $0.id < $1.id })
+                     turns: turns.values.filter { $0.provider != .opencode && $0.provider != .antigravity }.sorted { $0.id < $1.id },
+                     waiting: waiting.values.filter { $0.provider != .opencode && $0.provider != .antigravity }.sorted { $0.id < $1.id })
     }
 
     convenience init(saved: Saved) {
@@ -647,7 +650,21 @@ struct AgentLogRoot: Equatable {
             return AgentLogRoot(provider: provider, url: canonical(home.appending(path: path, directoryHint: .isDirectory)))
         }
         let needsPi = providers.contains(.pi) || providers.contains(.piCodex)
-        return claude + others + (needsPi ? piRoots(home: home) : [])
+        let antigravity = providers.contains(.antigravity) ? antigravityRoots(home: home) : []
+        return claude + others + antigravity + (needsPi ? piRoots(home: home) : [])
+    }
+
+    /// Where Antigravity (`agy` CLI, Antigravity IDE, and Antigravity App) keeps
+    /// conversation SQLite databases. Folders resolving to the same location are read once.
+    static func antigravityRoots(home: URL) -> [AgentLogRoot] {
+        var seen = Set<String>()
+        return [
+            ".gemini/antigravity-cli/conversations",
+            ".gemini/antigravity-ide/conversations",
+            ".gemini/antigravity/conversations",
+        ]
+        .map { AgentLogRoot(provider: .antigravity, url: canonical(home.appending(path: $0, directoryHint: .isDirectory))) }
+        .filter { seen.insert($0.url.path).inserted }
     }
 
     /// Where Gentle-Pi, Gentle-Agents and Pi keep their sessions. Folders that
@@ -685,8 +702,11 @@ struct AgentLogRoot: Equatable {
         let prefix = url.path + "/"
         guard path.hasPrefix(prefix) else { return false }
         if provider == .opencode { return path == url.appending(path: AgentOpenCodeReader.database).path }
-        guard path.hasSuffix(".jsonl") else { return false }
         let parts = path.dropFirst(prefix.count).split(separator: "/", omittingEmptySubsequences: false)
+        if provider == .antigravity {
+            return parts.count == 1 && !parts[0].isEmpty && !parts[0].hasPrefix(".") && parts[0].hasSuffix(".db")
+        }
+        guard path.hasSuffix(".jsonl") else { return false }
         if provider == .copilot {
             return parts.count == 2 && !parts[0].isEmpty && !parts[0].hasPrefix(".") && parts[1] == "events.jsonl"
         }
@@ -797,6 +817,7 @@ final class AgentLogCursor {
     /// Subagents report to a turn another file tracks.
     var tracksTurns: Bool {
         if provider.isPi { return false }
+        if provider == .antigravity { return state.parentSession.isEmpty }
         return provider == .claude ? parent == nil : (provider == .codex ? !state.codexSubagent : true)
     }
     /// The session log a Claude subagent works for.
@@ -1006,6 +1027,7 @@ enum AgentLogReader {
     static func isLog(_ path: String) -> Bool {
         let name = (path as NSString).lastPathComponent
         if name == AgentOpenCodeReader.database || name == AgentOpenCodeReader.database + "-wal" { return true }
+        if name.hasSuffix(".db") || name.hasSuffix(".db-wal") { return true }
         return path.hasSuffix(".jsonl")
     }
 
@@ -1188,6 +1210,16 @@ enum AgentLogReader {
                 for session in sessions { include(session.appending(path: "events.jsonl"), from: root) }
                 continue
             }
+            if root.provider == .antigravity {
+                let entries = (try? FileManager.default.contentsOfDirectory(
+                    at: root.url, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+                for entry in entries where root.accepts(entry.path) {
+                    if let modified = AgentAntigravityReader.modified(entry.path), modified >= horizon {
+                        found.append((entry.path, .antigravity, modified, false))
+                    }
+                }
+                continue
+            }
             guard let enumerator = FileManager.default.enumerator(at: root.url, includingPropertiesForKeys: keys,
                                                                   options: [.skipsPackageDescendants]) else { continue }
             for case let url as URL in enumerator where url.path.hasSuffix(".jsonl") {
@@ -1208,6 +1240,10 @@ enum AgentLogReader {
         guard shouldContinue() else { return }
         if cursor.provider == .opencode {
             AgentOpenCodeReader.readAppended(cursor, since: horizon, shouldContinue: shouldContinue, line: line)
+            return
+        }
+        if cursor.provider == .antigravity {
+            AgentAntigravityReader.readAppended(cursor, since: horizon, shouldContinue: shouldContinue, line: line)
             return
         }
         if cursor.provider == .cursor {

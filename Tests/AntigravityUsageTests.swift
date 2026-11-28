@@ -10,6 +10,7 @@ enum AntigravityUsageTests {
     static func run(_ suite: TestSuite) {
         geminiPricing(suite)
         sqliteAndProtobufReader(suite)
+        discoveryPollingAndArchive(suite)
     }
 
     private static func geminiPricing(_ suite: TestSuite) {
@@ -281,5 +282,103 @@ enum AntigravityUsageTests {
         }
         suite.expect(subCursor.state.parentSession == "conv-active" && store.records.count == 4,
                      "subagent DB reports its parent conversation and rolls usage into records")
+    }
+
+    private static func discoveryPollingAndArchive(_ suite: TestSuite) {
+        let tempHome = FileManager.default.temporaryDirectory.appending(path: "vorss-agy-home-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempHome) }
+        let cliRoot = tempHome.appending(path: ".gemini/antigravity-cli/conversations", directoryHint: .isDirectory)
+        let ideRoot = tempHome.appending(path: ".gemini/antigravity-ide/conversations", directoryHint: .isDirectory)
+        let appRoot = tempHome.appending(path: ".gemini/antigravity/conversations", directoryHint: .isDirectory)
+        try? FileManager.default.createDirectory(at: cliRoot, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: ideRoot, withIntermediateDirectories: true)
+
+        let roots = AgentLogRoot.antigravityRoots(home: tempHome)
+        suite.expect(roots.map(\.url.path) == [
+            AgentLogRoot.canonical(cliRoot).path,
+            AgentLogRoot.canonical(ideRoot).path,
+            AgentLogRoot.canonical(appRoot).path,
+        ], "antigravityRoots lists CLI, IDE and App conversation folders")
+
+        let cliMatch = AgentLogRoot(provider: .antigravity, url: AgentLogRoot.canonical(cliRoot))
+        suite.expect(cliMatch.accepts(cliMatch.url.appending(path: "a.db").path)
+                        && !cliMatch.accepts(cliMatch.url.appending(path: ".hidden.db").path)
+                        && !cliMatch.accepts(cliMatch.url.appending(path: "a.db-wal").path)
+                        && !cliMatch.accepts(cliMatch.url.appending(path: "nested/a.db").path)
+                        && AgentLogReader.isLog(cliMatch.url.appending(path: "a.db").path)
+                        && AgentLogReader.isLog(cliMatch.url.appending(path: "a.db-wal").path),
+                     "root accepts only direct .db files while file events wake on .db and .db-wal")
+
+        let now = Date()
+        let ts = Int64(now.timeIntervalSince1970)
+        let cliDB = cliRoot.appending(path: "cli-1.db").path
+        let ideDB = ideRoot.appending(path: "ide-1.db").path
+        let cliSubDB = cliRoot.appending(path: "cli-sub.db").path
+
+        let dbCLI = createDB(at: cliDB, wal: true)
+        insertBlob(dbCLI, sql: "INSERT INTO trajectory_metadata_blob (id, data) VALUES (?, ?)",
+                   text: "main", blob: trajectoryMetaBlob(workspaceURI: "file:///Users/me/code/cli-proj", cascadeID: "cli-1"))
+        insertBlob(dbCLI, sql: "INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, ?, ?, ?)",
+                   idx: 0, extraInts: [14, 3], blob: stepMetaBlob(createdAt: ts - 10))
+        insertBlob(dbCLI, sql: "INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, ?, ?, ?)",
+                   idx: 1, extraInts: [15, 2], blob: stepMetaBlob(createdAt: ts - 5, responseID: "r-cli-1"))
+        insertBlob(dbCLI, sql: "INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, 0)",
+                   idx: 0, blob: genMetadataBlob(model: "gemini-4-neon", input: 1000, output: 500, cacheRead: 0, thinking: 0, responseID: "r-cli-1"))
+
+        let dbIDE = createDB(at: ideDB, wal: false)
+        insertBlob(dbIDE, sql: "INSERT INTO trajectory_metadata_blob (id, data) VALUES (?, ?)",
+                   text: "main", blob: trajectoryMetaBlob(workspaceURI: "file:///Users/me/code/ide-proj", cascadeID: "ide-1"))
+        insertBlob(dbIDE, sql: "INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, ?, ?, ?)",
+                   idx: 0, extraInts: [14, 3], blob: stepMetaBlob(createdAt: ts - 20))
+        insertBlob(dbIDE, sql: "INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, ?, ?, ?)",
+                   idx: 1, extraInts: [15, 3], blob: stepMetaBlob(createdAt: ts - 15, completedAt: ts - 14, responseID: "r-ide-1"))
+        insertBlob(dbIDE, sql: "INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, 0)",
+                   idx: 0, blob: genMetadataBlob(model: "gemini-4-hydrogen", input: 2000, output: 1000, cacheRead: 0, thinking: 0, responseID: "r-ide-1"))
+        sqlite3_close(dbIDE)
+
+        let dbSub = createDB(at: cliSubDB, wal: false)
+        insertBlob(dbSub, sql: "INSERT INTO trajectory_metadata_blob (id, data) VALUES (?, ?)",
+                   text: "main", blob: trajectoryMetaBlob(workspaceURI: "file:///Users/me/code/cli-proj", cascadeID: "cli-1") + pbString(5, "cli-1"))
+        insertBlob(dbSub, sql: "INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, ?, ?, ?)",
+                   idx: 0, extraInts: [14, 3], blob: stepMetaBlob(createdAt: ts - 8))
+        insertBlob(dbSub, sql: "INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, ?, ?, ?)",
+                   idx: 1, extraInts: [15, 3], blob: stepMetaBlob(createdAt: ts - 4, completedAt: ts - 3, responseID: "r-sub-1"))
+        insertBlob(dbSub, sql: "INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, 0)",
+                   idx: 0, blob: genMetadataBlob(model: "gemini-3.8-flash", input: 4000, output: 1000, cacheRead: 0, thinking: 0, responseID: "r-sub-1"))
+        sqlite3_close(dbSub)
+
+        let discovered = AgentLogReader.discover(AgentLogRoot.all(home: tempHome, providers: [.antigravity]),
+                                                 since: now.addingTimeInterval(-3600))
+        suite.expect(Set(discovered.map(\.path)) == Set([AgentLogRoot.canonical(URL(fileURLWithPath: cliDB)).path,
+                                                          AgentLogRoot.canonical(URL(fileURLWithPath: ideDB)).path,
+                                                          AgentLogRoot.canonical(URL(fileURLWithPath: cliSubDB)).path]),
+                     "discover finds Antigravity DBs across both CLI and IDE roots")
+
+        let host = AgentUsageReadTests.Host()
+        host.home = tempHome
+        host.start(session: 1, providers: [.antigravity], cancellation: AgentUsageReadTests.Cancellation())
+        suite.expect(host.store.records.count == 3 && host.snapshot.seen == [.antigravity]
+                        && host.snapshot.usage(.today).projects.map(\.name).sorted() == ["cli-proj", "ide-proj"],
+                     "service startup discovers and aggregates CLI, IDE and subagent DBs")
+        let canonicalCLI = AgentLogRoot.canonical(URL(fileURLWithPath: cliDB)).path
+        suite.expect(host.store.turns[canonicalCLI] != nil && host.store.turns.count == 1,
+                     "only root active conversation opens a live turn; subagent does not duplicate turns")
+        suite.expect(host.store.saved.records.isEmpty && host.store.saved.turns.isEmpty && host.progressMark == 0,
+                     "Antigravity DB records and turns stay out of the binary archive like OpenCode")
+
+        // Live WAL update picked up via filesChanged on -wal while write handle is open.
+        sqlite3_exec(dbCLI, "UPDATE steps SET status = 3 WHERE idx = 1;", nil, nil, nil)
+        insertBlob(dbCLI, sql: "INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, ?, ?, ?)",
+                   idx: 2, extraInts: [15, 3], blob: stepMetaBlob(createdAt: ts, completedAt: ts + 1, responseID: "r-cli-2"))
+        insertBlob(dbCLI, sql: "INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, 0)",
+                   idx: 1, blob: genMetadataBlob(model: "gemini-4-neon", input: 500, output: 100, cacheRead: 0, thinking: 0, responseID: "r-cli-2"))
+        host.filesChanged([canonicalCLI + "-wal"], rescan: false)
+        sqlite3_close(dbCLI)
+        suite.expect(host.store.records.count == 4 && host.store.turns.isEmpty,
+                     "file event on -wal reads appended Antigravity generation and settles turn")
+
+        let archive = AgentUsageArchive.Contents(providers: [.antigravity, .codex], store: AgentUsageStore.Saved(), cursors: [])
+        let decoded = AgentUsageArchive.decode(AgentUsageArchive.encode(archive, build: "1.0-1"), build: "1.0-1")
+        suite.expect(decoded?.providers == [.antigravity, .codex], "archive round-trips .antigravity provider set")
     }
 }

@@ -58,7 +58,7 @@ enum AgentAntigravityReader {
         guard let db = openReadOnly(cursor.path) else { return }
         defer { sqlite3_close(db) }
 
-        if !cursor.antigravity.loadedMeta {
+        if !cursor.antigravity.loadedMeta || (cursor.antigravity.project.isEmpty && cursor.antigravity.lastGenIdx < 0) {
             loadMetadata(db: db, path: cursor.path, into: &cursor.antigravity)
         }
 
@@ -161,7 +161,7 @@ enum AgentAntigravityReader {
         }
         sqlite3_finalize(stmt)
 
-        let ownSession = session.isEmpty ? (blobCascade.isEmpty ? fallbackID : blobCascade) : session
+        let ownSession = session.isEmpty ? fallbackID : session
         if parentSession.isEmpty, !blobCascade.isEmpty, blobCascade != ownSession {
             parentSession = blobCascade
         }
