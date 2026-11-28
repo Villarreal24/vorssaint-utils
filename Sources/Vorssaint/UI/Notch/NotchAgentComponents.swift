@@ -13,6 +13,7 @@ extension AgentProvider {
         case .opencode: return Color(red: 0.06, green: 0.73, blue: 0.51)
         case .copilot: return Color(red: 0.30, green: 0.78, blue: 0.68)
         case .cursor: return Color(red: 0.42, green: 0.48, blue: 0.78)
+        case .antigravity: return Color(red: 0.26, green: 0.65, blue: 0.96)
         case .pi, .piCodex: return Color(red: 0.72, green: 0.56, blue: 0.96)
         }
     }
@@ -378,6 +379,7 @@ private extension AgentProvider {
         case .opencode: return ["ai.opencode.desktop", "ai.opencode.desktop.beta", "ai.opencode.desktop.dev"]
         case .copilot: return ["com.github.githubapp"]
         case .cursor: return ["com.todesktop.230313mzl4w4u92"]
+        case .antigravity: return ["com.google.antigravity-ide"]
         case .pi, .piCodex: return []
         }
     }
@@ -393,7 +395,7 @@ private extension AgentProvider {
         case .codex: return ["chatgptTemplate"]
         // The OpenCode app shows nothing in the menu bar; its icon stands in.
         case .opencode: return []
-        case .copilot, .cursor, .pi, .piCodex: return []
+        case .copilot, .cursor, .antigravity, .pi, .piCodex: return []
         }
     }
 }

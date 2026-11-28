@@ -803,6 +803,7 @@ final class AgentLogCursor {
     let parent: String?
     /// Replies still being written and the rows read last, for a database.
     var openCode = AgentOpenCodeProgress()
+    var antigravity = AgentAntigravityProgress()
     var offset: UInt64 = 0
     var identity: UInt64 = 0
     var pending = Data()

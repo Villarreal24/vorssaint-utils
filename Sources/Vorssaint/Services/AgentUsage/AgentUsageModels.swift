@@ -6,7 +6,7 @@ import Foundation
 /// The coding agents whose session logs the island reads. Their names are
 /// product names and stay untranslated.
 enum AgentProvider: String, CaseIterable, Identifiable, Codable {
-    case claude, codex, opencode, copilot, cursor
+    case claude, codex, opencode, copilot, cursor, antigravity
     /// Pi sessions, read while Claude or Codex is on. Anthropic usage counts
     /// with Claude's API value; OpenAI/Codex usage counts with Codex's API value.
     /// Neither has a card, limits or turns of their own.
@@ -24,6 +24,7 @@ enum AgentProvider: String, CaseIterable, Identifiable, Codable {
         case .opencode: return "OpenCode"
         case .copilot: return "GitHub Copilot"
         case .cursor: return "Cursor"
+        case .antigravity: return "Antigravity"
         case .pi, .piCodex: return "Pi"
         }
     }
@@ -35,6 +36,7 @@ enum AgentProvider: String, CaseIterable, Identifiable, Codable {
         case .opencode: return "terminal"
         case .copilot: return "infinity"
         case .cursor: return "cursorarrow"
+        case .antigravity: return "sparkles"
         case .pi: return "sparkle"
         case .piCodex: return "chevron.left.forwardslash.chevron.right"
         }
