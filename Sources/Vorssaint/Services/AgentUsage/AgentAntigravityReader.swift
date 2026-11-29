@@ -255,10 +255,10 @@ enum AgentAntigravityReader {
         }
         progress.openStepIndices = nextOpenSteps
 
-        guard progress.parentSession.isEmpty else { return ([], []) }
-        var events: [[String: Any]] = []
-        let lastIdx = rows.last?.idx
-        func appendActive(at moment: TimeInterval?) {
+        func isTerminalPlanner(_ row: StepRow) -> Bool {
+            row.stepType == 15 && row.status >= 3 && (!row.hasToolCalls || row.status >= 4)
+        }
+        func activePayload(at moment: TimeInterval?) -> [String: Any] {
             var json: [String: Any] = [
                 "type": "turn",
                 "event": "active",
@@ -267,7 +267,19 @@ enum AgentAntigravityReader {
                 "parent": progress.parentSession,
             ]
             if let moment { json["timestamp"] = moment }
-            events.append(json)
+            return json
+        }
+
+        if !progress.parentSession.isEmpty {
+            guard let lastRow = rows.last,
+                  !nextOpenSteps.isEmpty || !isTerminalPlanner(lastRow) else { return ([], []) }
+            return ([activePayload(at: lastRow.completedAt ?? lastRow.createdAt)], [])
+        }
+
+        var events: [[String: Any]] = []
+        let lastIdx = rows.last?.idx
+        func appendActive(at moment: TimeInterval?) {
+            events.append(activePayload(at: moment))
         }
         func appendEnded(at moment: TimeInterval?, completed: Bool) {
             let duration: TimeInterval?
@@ -310,17 +322,17 @@ enum AgentAntigravityReader {
             } else if row.status == 1 || row.status == 2 {
                 appendActive(at: row.createdAt ?? row.completedAt)
             } else if row.stepType == 15 && row.status >= 3 {
-                let isFinalReply = !row.hasToolCalls && row.idx == lastIdx && nextOpenSteps.isEmpty
+                let isTerminal = isTerminalPlanner(row) && row.idx == lastIdx && nextOpenSteps.isEmpty
                 let moment = row.completedAt ?? row.createdAt
-                if isFinalReply {
+                if isTerminal {
                     appendEnded(at: moment, completed: row.status == 3)
                 } else {
                     appendActive(at: moment)
                 }
             } else if row.stepType == 101 && row.status == 3 {
                 appendActive(at: row.createdAt ?? row.completedAt)
-            } else if row.status >= 4 && row.idx == lastIdx && nextOpenSteps.isEmpty {
-                appendEnded(at: row.completedAt ?? row.createdAt, completed: false)
+            } else if row.status >= 4 {
+                appendActive(at: row.completedAt ?? row.createdAt)
             }
         }
         if events.last?["event"] as? String == "ended", let ended = events.popLast() {

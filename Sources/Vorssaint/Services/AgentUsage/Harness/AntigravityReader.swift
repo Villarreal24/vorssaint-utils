@@ -28,8 +28,11 @@ struct AntigravityReader: AgentHarnessReader {
 
         switch type {
         case "turn":
-            guard state.parentSession.isEmpty, let event = json["event"] as? String else { return [] }
+            guard let event = json["event"] as? String else { return [] }
             let date = AgentLogParser.seconds(json["timestamp"]) ?? now
+            if !state.parentSession.isEmpty {
+                return event == "active" ? [.turnActive(date)] : []
+            }
             switch event {
             case "began":
                 state.turnOpen = true

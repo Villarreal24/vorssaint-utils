@@ -318,13 +318,14 @@ enum AntigravityUsageTests {
         }
 
         @discardableResult
-        func poll(_ cursor: AgentLogCursor, into store: AgentUsageStore, now: Date) -> [AgentUsageEvent] {
+        func poll(_ cursor: AgentLogCursor, into store: AgentUsageStore, parent: String? = nil, now: Date) -> [AgentUsageEvent] {
             var events: [AgentUsageEvent] = []
             let horizon = now.addingTimeInterval(-86_400 * 91)
             AgentAntigravityReader.readAppended(cursor, since: horizon) { line in
                 let entries = AntigravityReader().parse(line, state: &cursor.state, now: now)
                 events.append(contentsOf: store.apply(entries, file: cursor.path, provider: .antigravity,
                                                       tracksTurns: cursor.tracksTurns,
+                                                      parent: cursor.tracksTurns ? nil : parent,
                                                       modified: cursor.modified, now: now))
             }
             return events
@@ -423,7 +424,7 @@ enum AntigravityUsageTests {
                      "S3b: step_type=101 wakeup reactivates closed turn and subsequent final step_type=15 closes it")
         sqlite3_close(db3b)
 
-        // S3c: Terminal error/cancel (status >= 4) closes turn with completed=false (no .finished event).
+        // S3c: Terminal step_type=15 with status >= 4 closes turn with completed=false (no .finished event).
         let s3cPath = tempRoot.appending(path: "s3c-error.db").path
         let db3c = createDB(at: s3cPath, wal: true)
         insertStep(db3c, idx: 0, stepType: 14, status: 3, metadata: stepMetaBlob(createdAt: t0))
@@ -432,10 +433,12 @@ enum AntigravityUsageTests {
         let cursor3c = AgentLogCursor(path: s3cPath, provider: .antigravity)
         poll(cursor3c, into: store3c, now: Date(timeIntervalSince1970: TimeInterval(t0 + 1)))
         let s3cOpened = store3c.turns[s3cPath] != nil
-        insertStep(db3c, idx: 1, stepType: 132, status: 4, metadata: stepMetaBlob(createdAt: t0 + 2, completedAt: t0 + 3))
+        insertStep(db3c, idx: 1, stepType: 15, status: 4,
+                   metadata: stepMetaBlob(createdAt: t0 + 2, completedAt: t0 + 3),
+                   payload: plannerStepPayload(hasToolCalls: false))
         let events3c = poll(cursor3c, into: store3c, now: Date(timeIntervalSince1970: TimeInterval(t0 + 4)))
         suite.expect(s3cOpened && store3c.turns[s3cPath] == nil && events3c.isEmpty,
-                     "S3c: terminal status >= 4 closes turn without emitting .finished")
+                     "S3c: terminal step_type=15 with status >= 4 closes turn without emitting .finished")
         sqlite3_close(db3c)
 
         // S3d: Legacy DB omitting step_payload column reads steps & generations and closes on step_type=15, status=3.
@@ -482,6 +485,242 @@ enum AntigravityUsageTests {
         suite.expect(store2b.turns[s2bPath] != nil
                         && store2b.turns[s2bPath]?.started == Date(timeIntervalSince1970: TimeInterval(t2Start)),
                      "S2b: multi-turn cold replay keeps Turn 2 open with Turn 2 start timestamp")
+
+        // S6a: Non-15 tool errors (step_type=132, status=7 and status=6) keep turn open and preserve start & cost.
+        let s6aPath = tempRoot.appending(path: "s6a-tool-errors.db").path
+        let db6a = createDB(at: s6aPath, wal: true)
+        insertBlob(db6a, sql: "INSERT INTO trajectory_metadata_blob (id, data) VALUES (?, ?)",
+                   text: "main", blob: trajectoryMetaBlob(workspaceURI: "file:///Users/me/code/agy-s6a", cascadeID: "s6a-tool-errors"))
+        insertStep(db6a, idx: 0, stepType: 14, status: 3, metadata: stepMetaBlob(createdAt: t0))
+        insertStep(db6a, idx: 1, stepType: 15, status: 3,
+                   metadata: stepMetaBlob(createdAt: t0 + 2, completedAt: t0 + 3, responseID: "r6a-0"),
+                   payload: plannerStepPayload(hasToolCalls: true))
+        insertBlob(db6a, sql: "INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, 0)",
+                   idx: 0, blob: genMetadataBlob(model: "gemini-4-neon", input: tokens0.input, output: tokens0.output,
+                                                 cacheRead: tokens0.cacheRead, thinking: tokens0.reasoning,
+                                                 responseID: "r6a-0", lastStepIndex: 0))
+        let store6a = AgentUsageStore()
+        store6a.reportsTransitions = true
+        let cursor6a = AgentLogCursor(path: s6aPath, provider: .antigravity)
+        _ = poll(cursor6a, into: store6a, now: Date(timeIntervalSince1970: TimeInterval(t0 + 4)))
+
+        insertStep(db6a, idx: 2, stepType: 132, status: 7, metadata: stepMetaBlob(createdAt: t0 + 5, completedAt: t0 + 6))
+        let events6a1 = poll(cursor6a, into: store6a, now: Date(timeIntervalSince1970: TimeInterval(t0 + 7)))
+        insertStep(db6a, idx: 3, stepType: 132, status: 6, metadata: stepMetaBlob(createdAt: t0 + 8, completedAt: t0 + 9))
+        let events6a2 = poll(cursor6a, into: store6a, now: Date(timeIntervalSince1970: TimeInterval(t0 + 10)))
+        suite.expect(events6a1.isEmpty && events6a2.isEmpty
+                        && store6a.turns[s6aPath] != nil
+                        && store6a.turns[s6aPath]?.started == Date(timeIntervalSince1970: TimeInterval(t0))
+                        && abs((store6a.turns[s6aPath]?.cost ?? -1) - cost0) < 1e-12,
+                     "S6a: non-15 tool errors (status 7 and 6) keep turn open and preserve start and cost")
+        sqlite3_close(db6a)
+
+        // S6b: Terminal step_type=15 with status >= 4 (with or without tool_calls) closes turn with completed=false.
+        let s6bTruePath = tempRoot.appending(path: "s6b-tc-true.db").path
+        let db6bTrue = createDB(at: s6bTruePath, wal: true)
+        insertStep(db6bTrue, idx: 0, stepType: 14, status: 3, metadata: stepMetaBlob(createdAt: t0))
+        let store6b = AgentUsageStore()
+        store6b.reportsTransitions = true
+        let cursor6bTrue = AgentLogCursor(path: s6bTruePath, provider: .antigravity)
+        _ = poll(cursor6bTrue, into: store6b, now: Date(timeIntervalSince1970: TimeInterval(t0 + 1)))
+        let s6bTrueOpened = store6b.turns[s6bTruePath] != nil
+        insertStep(db6bTrue, idx: 1, stepType: 15, status: 4,
+                   metadata: stepMetaBlob(createdAt: t0 + 2, completedAt: t0 + 3),
+                   payload: plannerStepPayload(hasToolCalls: true))
+        let events6bTrue = poll(cursor6bTrue, into: store6b, now: Date(timeIntervalSince1970: TimeInterval(t0 + 4)))
+
+        let s6bFalsePath = tempRoot.appending(path: "s6b-tc-false.db").path
+        let db6bFalse = createDB(at: s6bFalsePath, wal: true)
+        insertStep(db6bFalse, idx: 0, stepType: 14, status: 3, metadata: stepMetaBlob(createdAt: t0))
+        let cursor6bFalse = AgentLogCursor(path: s6bFalsePath, provider: .antigravity)
+        _ = poll(cursor6bFalse, into: store6b, now: Date(timeIntervalSince1970: TimeInterval(t0 + 1)))
+        let s6bFalseOpened = store6b.turns[s6bFalsePath] != nil
+        insertStep(db6bFalse, idx: 1, stepType: 15, status: 4,
+                   metadata: stepMetaBlob(createdAt: t0 + 2, completedAt: t0 + 3),
+                   payload: plannerStepPayload(hasToolCalls: false))
+        let events6bFalse = poll(cursor6bFalse, into: store6b, now: Date(timeIntervalSince1970: TimeInterval(t0 + 4)))
+        suite.expect(s6bTrueOpened && store6b.turns[s6bTruePath] == nil && events6bTrue.isEmpty
+                        && s6bFalseOpened && store6b.turns[s6bFalsePath] == nil && events6bFalse.isEmpty,
+                     "S6b: terminal step_type=15 with status >= 4 closes turn with completed=false regardless of tool_calls")
+        sqlite3_close(db6bTrue)
+        sqlite3_close(db6bFalse)
+
+        // S7/S8a: Full subagent + wakeup lifecycle preserves started, model, project, and combined cost.
+        let s7ParentPath = tempRoot.appending(path: "s7-parent.db").path
+        let s7SubPath = tempRoot.appending(path: "s7-sub.db").path
+        let db7Parent = createDB(at: s7ParentPath, wal: true)
+        insertBlob(db7Parent, sql: "INSERT INTO trajectory_metadata_blob (id, data) VALUES (?, ?)",
+                   text: "main", blob: trajectoryMetaBlob(workspaceURI: "file:///Users/me/code/agy-parent", cascadeID: "s7-parent"))
+        insertStep(db7Parent, idx: 0, stepType: 14, status: 3, metadata: stepMetaBlob(createdAt: t0))
+        insertStep(db7Parent, idx: 1, stepType: 15, status: 3,
+                   metadata: stepMetaBlob(createdAt: t0 + 2, completedAt: t0 + 3, responseID: "r7-p0"),
+                   payload: plannerStepPayload(hasToolCalls: false))
+        insertBlob(db7Parent, sql: "INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, 0)",
+                   idx: 0, blob: genMetadataBlob(model: "gemini-4-neon", input: tokens0.input, output: tokens0.output,
+                                                 cacheRead: tokens0.cacheRead, thinking: tokens0.reasoning,
+                                                 responseID: "r7-p0", lastStepIndex: 0))
+        let store7 = AgentUsageStore()
+        store7.reportsTransitions = true
+        let cursor7Parent = AgentLogCursor(path: s7ParentPath, provider: .antigravity)
+        _ = poll(cursor7Parent, into: store7, now: Date(timeIntervalSince1970: TimeInterval(t0 + 4)))
+        let s7PausedCleanly = store7.turns[s7ParentPath] == nil && store7.waiting[s7ParentPath] == nil
+
+        let tokensSub = AgentTokens(input: 8_000, cacheWrite: 0, cacheRead: 10_000, output: 600, reasoning: 50)
+        let costSub = AgentPricing.cost(AgentBillable(tokens: tokensSub), model: "gemini-3.8-flash").cost ?? 0
+        let db7Sub = createDB(at: s7SubPath, wal: true)
+        insertBlob(db7Sub, sql: "INSERT INTO trajectory_metadata_blob (id, data) VALUES (?, ?)",
+                   text: "main", blob: trajectoryMetaBlob(workspaceURI: "file:///Users/me/code/agy-sub", cascadeID: "s7-sub"))
+        insertBlob(db7Sub, sql: "INSERT INTO parent_references (idx, data) VALUES (?, ?)",
+                   idx: 0, blob: pbString(1, "s7-parent"))
+        insertStep(db7Sub, idx: 0, stepType: 14, status: 3, metadata: stepMetaBlob(createdAt: t0 + 5))
+        insertStep(db7Sub, idx: 1, stepType: 132, status: 2, metadata: stepMetaBlob(createdAt: t0 + 6))
+        insertBlob(db7Sub, sql: "INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, 0)",
+                   idx: 0, blob: genMetadataBlob(model: "gemini-3.8-flash", input: tokensSub.input, output: tokensSub.output,
+                                                 cacheRead: tokensSub.cacheRead, thinking: tokensSub.reasoning,
+                                                 responseID: "r7-sub0", lastStepIndex: 0))
+        let cursor7Sub = AgentLogCursor(path: s7SubPath, provider: .antigravity)
+        let events7Sub = poll(cursor7Sub, into: store7, parent: s7ParentPath, now: Date(timeIntervalSince1970: TimeInterval(t0 + 7)))
+        let s7Reactivated = events7Sub.isEmpty
+            && store7.turns.count == 1
+            && store7.turns[s7ParentPath]?.started == Date(timeIntervalSince1970: TimeInterval(t0))
+            && store7.turns[s7ParentPath]?.model == "gemini-4-neon"
+            && store7.turns[s7ParentPath]?.project == "agy-parent"
+            && abs((store7.turns[s7ParentPath]?.cost ?? -1) - (cost0 + costSub)) < 1e-12
+
+        sqlite3_exec(db7Sub, "UPDATE steps SET status = 3 WHERE idx = 1;", nil, nil, nil)
+        insertStep(db7Sub, idx: 2, stepType: 15, status: 3,
+                   metadata: stepMetaBlob(createdAt: t0 + 8, completedAt: t0 + 9),
+                   payload: plannerStepPayload(hasToolCalls: false))
+        _ = poll(cursor7Sub, into: store7, parent: s7ParentPath, now: Date(timeIntervalSince1970: TimeInterval(t0 + 10)))
+
+        insertStep(db7Parent, idx: 2, stepType: 101, status: 3, metadata: stepMetaBlob(createdAt: t0 + 10))
+        insertBlob(db7Parent, sql: "INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, 0)",
+                   idx: 1, blob: genMetadataBlob(model: "gemini-4-neon", input: tokens1.input, output: tokens1.output,
+                                                 cacheRead: tokens1.cacheRead, thinking: tokens1.reasoning,
+                                                 responseID: "r7-p1", lastStepIndex: 1))
+        let events7Wakeup = poll(cursor7Parent, into: store7, now: Date(timeIntervalSince1970: TimeInterval(t0 + 11)))
+        let s7WakeupOpen = events7Wakeup.isEmpty
+            && store7.turns[s7ParentPath] != nil
+            && store7.turns[s7ParentPath]?.started == Date(timeIntervalSince1970: TimeInterval(t0))
+            && abs((store7.turns[s7ParentPath]?.cost ?? -1) - (cost0 + costSub + cost1)) < 1e-12
+
+        insertStep(db7Parent, idx: 3, stepType: 15, status: 3,
+                   metadata: stepMetaBlob(createdAt: t0 + 12, completedAt: t0 + 13),
+                   payload: plannerStepPayload(hasToolCalls: false))
+        let events7Final = poll(cursor7Parent, into: store7, now: Date(timeIntervalSince1970: TimeInterval(t0 + 14)))
+        var s7FinalMatches = false
+        if case .finished(.antigravity, _, let cost, let tokens, let project)? = events7Final.first, events7Final.count == 1 {
+            s7FinalMatches = abs(cost - (cost0 + costSub + cost1)) < 1e-12
+                && tokens == tokens0.total + tokensSub.total + tokens1.total
+                && project == "agy-parent"
+        }
+        suite.expect(s7PausedCleanly && s7Reactivated && s7WakeupOpen && store7.turns[s7ParentPath] == nil && s7FinalMatches,
+                     "S7/S8a: subagent heartbeat and 101 wakeup preserve parent started, model, project and combined cost")
+        sqlite3_close(db7Sub)
+        sqlite3_close(db7Parent)
+
+        // S8b: Fast completed subagent does not open phantom turn; 101 wakeup restores combined cost.
+        let s8bParentPath = tempRoot.appending(path: "s8b-parent.db").path
+        let s8bSubPath = tempRoot.appending(path: "s8b-sub.db").path
+        let db8bParent = createDB(at: s8bParentPath, wal: true)
+        insertBlob(db8bParent, sql: "INSERT INTO trajectory_metadata_blob (id, data) VALUES (?, ?)",
+                   text: "main", blob: trajectoryMetaBlob(workspaceURI: "file:///Users/me/code/agy-s8b", cascadeID: "s8b-parent"))
+        insertStep(db8bParent, idx: 0, stepType: 14, status: 3, metadata: stepMetaBlob(createdAt: t0))
+        insertStep(db8bParent, idx: 1, stepType: 15, status: 3,
+                   metadata: stepMetaBlob(createdAt: t0 + 2, completedAt: t0 + 3, responseID: "r8b-p0"),
+                   payload: plannerStepPayload(hasToolCalls: false))
+        insertBlob(db8bParent, sql: "INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, 0)",
+                   idx: 0, blob: genMetadataBlob(model: "gemini-4-neon", input: tokens0.input, output: tokens0.output,
+                                                 cacheRead: tokens0.cacheRead, thinking: tokens0.reasoning,
+                                                 responseID: "r8b-p0", lastStepIndex: 0))
+        let store8b = AgentUsageStore()
+        store8b.reportsTransitions = true
+        let cursor8bParent = AgentLogCursor(path: s8bParentPath, provider: .antigravity)
+        _ = poll(cursor8bParent, into: store8b, now: Date(timeIntervalSince1970: TimeInterval(t0 + 4)))
+        let s8bPaused = store8b.turns[s8bParentPath] == nil
+
+        let db8bSub = createDB(at: s8bSubPath, wal: false)
+        insertBlob(db8bSub, sql: "INSERT INTO trajectory_metadata_blob (id, data) VALUES (?, ?)",
+                   text: "main", blob: trajectoryMetaBlob(workspaceURI: "file:///Users/me/code/agy-s8b", cascadeID: "s8b-sub"))
+        insertBlob(db8bSub, sql: "INSERT INTO parent_references (idx, data) VALUES (?, ?)",
+                   idx: 0, blob: pbString(1, "s8b-parent"))
+        insertStep(db8bSub, idx: 0, stepType: 14, status: 3, metadata: stepMetaBlob(createdAt: t0 + 4))
+        insertStep(db8bSub, idx: 1, stepType: 15, status: 3,
+                   metadata: stepMetaBlob(createdAt: t0 + 5, completedAt: t0 + 6, responseID: "r8b-sub0"),
+                   payload: plannerStepPayload(hasToolCalls: false))
+        insertBlob(db8bSub, sql: "INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, 0)",
+                   idx: 0, blob: genMetadataBlob(model: "gemini-3.8-flash", input: tokensSub.input, output: tokensSub.output,
+                                                 cacheRead: tokensSub.cacheRead, thinking: tokensSub.reasoning,
+                                                 responseID: "r8b-sub0", lastStepIndex: 0))
+        sqlite3_close(db8bSub)
+        let cursor8bSub = AgentLogCursor(path: s8bSubPath, provider: .antigravity)
+        _ = poll(cursor8bSub, into: store8b, parent: s8bParentPath, now: Date(timeIntervalSince1970: TimeInterval(t0 + 7)))
+        let s8bNoPhantom = store8b.turns[s8bParentPath] == nil && store8b.waiting[s8bParentPath] == nil
+
+        insertStep(db8bParent, idx: 2, stepType: 101, status: 3, metadata: stepMetaBlob(createdAt: t0 + 8))
+        _ = poll(cursor8bParent, into: store8b, now: Date(timeIntervalSince1970: TimeInterval(t0 + 9)))
+        suite.expect(s8bPaused && s8bNoPhantom
+                        && store8b.turns[s8bParentPath]?.started == Date(timeIntervalSince1970: TimeInterval(t0))
+                        && abs((store8b.turns[s8bParentPath]?.cost ?? -1) - (cost0 + costSub)) < 1e-12,
+                     "S8b: already-finished subagent avoids phantom live turn and 101 wakeup restores combined cost")
+        sqlite3_close(db8bParent)
+
+        // S8c: Genuine new user prompt (step_type=14) starts fresh turn with cost=0 and clears prior resumable state.
+        let s8cPath = tempRoot.appending(path: "s8c-new-prompt.db").path
+        let db8c = createDB(at: s8cPath, wal: true)
+        insertStep(db8c, idx: 0, stepType: 14, status: 3, metadata: stepMetaBlob(createdAt: t0))
+        insertStep(db8c, idx: 1, stepType: 15, status: 3,
+                   metadata: stepMetaBlob(createdAt: t0 + 2, completedAt: t0 + 3, responseID: "r8c-0"),
+                   payload: plannerStepPayload(hasToolCalls: false))
+        insertBlob(db8c, sql: "INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, 0)",
+                   idx: 0, blob: genMetadataBlob(model: "gemini-4-neon", input: tokens0.input, output: tokens0.output,
+                                                 cacheRead: tokens0.cacheRead, thinking: tokens0.reasoning,
+                                                 responseID: "r8c-0", lastStepIndex: 0))
+        let store8c = AgentUsageStore()
+        let cursor8c = AgentLogCursor(path: s8cPath, provider: .antigravity)
+        _ = poll(cursor8c, into: store8c, now: Date(timeIntervalSince1970: TimeInterval(t0 + 4)))
+        let s8cClosedFirst = store8c.turns[s8cPath] == nil
+        insertStep(db8c, idx: 2, stepType: 14, status: 3, metadata: stepMetaBlob(createdAt: t0 + 20))
+        insertStep(db8c, idx: 3, stepType: 132, status: 2, metadata: stepMetaBlob(createdAt: t0 + 21))
+        _ = poll(cursor8c, into: store8c, now: Date(timeIntervalSince1970: TimeInterval(t0 + 22)))
+        suite.expect(s8cClosedFirst
+                        && store8c.turns[s8cPath]?.started == Date(timeIntervalSince1970: TimeInterval(t0 + 20))
+                        && store8c.turns[s8cPath]?.cost == 0
+                        && store8c.turns[s8cPath]?.tokens == AgentTokens(),
+                     "S8c: genuine new user step_type=14 opens fresh turn with zero cost and clears resumable state")
+        sqlite3_close(db8c)
+
+        // S7b: Closed historical parent and subagent DBs polled with reportsTransitions=false leave turns and waiting empty.
+        let s7bParentPath = tempRoot.appending(path: "s7b-hist-parent.db").path
+        let s7bSubPath = tempRoot.appending(path: "s7b-hist-sub.db").path
+        let db7bParent = createDB(at: s7bParentPath, wal: false)
+        insertBlob(db7bParent, sql: "INSERT INTO trajectory_metadata_blob (id, data) VALUES (?, ?)",
+                   text: "main", blob: trajectoryMetaBlob(workspaceURI: "file:///Users/me/code/agy-hist", cascadeID: "s7b-hist-parent"))
+        insertStep(db7bParent, idx: 0, stepType: 14, status: 3, metadata: stepMetaBlob(createdAt: t0))
+        insertStep(db7bParent, idx: 1, stepType: 15, status: 3,
+                   metadata: stepMetaBlob(createdAt: t0 + 2, completedAt: t0 + 3),
+                   payload: plannerStepPayload(hasToolCalls: false))
+        sqlite3_close(db7bParent)
+
+        let db7bSub = createDB(at: s7bSubPath, wal: false)
+        insertBlob(db7bSub, sql: "INSERT INTO trajectory_metadata_blob (id, data) VALUES (?, ?)",
+                   text: "main", blob: trajectoryMetaBlob(workspaceURI: "file:///Users/me/code/agy-hist", cascadeID: "s7b-hist-sub"))
+        insertBlob(db7bSub, sql: "INSERT INTO parent_references (idx, data) VALUES (?, ?)",
+                   idx: 0, blob: pbString(1, "s7b-hist-parent"))
+        insertStep(db7bSub, idx: 0, stepType: 14, status: 3, metadata: stepMetaBlob(createdAt: t0 + 1))
+        insertStep(db7bSub, idx: 1, stepType: 15, status: 3,
+                   metadata: stepMetaBlob(createdAt: t0 + 2, completedAt: t0 + 3),
+                   payload: plannerStepPayload(hasToolCalls: false))
+        sqlite3_close(db7bSub)
+
+        let store7b = AgentUsageStore()
+        store7b.reportsTransitions = false
+        let cursor7bParent = AgentLogCursor(path: s7bParentPath, provider: .antigravity)
+        let cursor7bSub = AgentLogCursor(path: s7bSubPath, provider: .antigravity)
+        _ = poll(cursor7bParent, into: store7b, now: Date(timeIntervalSince1970: TimeInterval(t0 + 10)))
+        _ = poll(cursor7bSub, into: store7b, parent: s7bParentPath, now: Date(timeIntervalSince1970: TimeInterval(t0 + 10)))
+        suite.expect(store7b.turns.isEmpty && store7b.waiting.isEmpty,
+                     "S7b: closed historical parent and subagent DBs leave turns and waiting empty")
     }
 
     private static func discoveryPollingAndArchive(_ suite: TestSuite) {

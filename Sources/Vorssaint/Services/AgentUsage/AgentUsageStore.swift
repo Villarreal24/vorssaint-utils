@@ -27,6 +27,9 @@ final class AgentUsageStore {
     /// Turns gone quiet, by log file: not shown as working, but work that
     /// resumes after an approval or a long command goes on with them.
     private(set) var waiting: [String: AgentLiveSession] = [:]
+    /// Recently closed Antigravity turns kept private so subagents or wakeups
+    /// can resume them without showing a phantom live turn while paused.
+    private var resumable: [String: AgentLiveSession] = [:]
     /// Claude turns whose process was seen running, by log file.
     private var registered: Set<String> = []
     /// Turns whose last step ended expecting more, by log file, with when.
@@ -141,6 +144,7 @@ final class AgentUsageStore {
                 // the second reading skips as repeats.
                 if let turn = turns[file] ?? waiting[file], abs(turn.started.timeIntervalSince(date)) < 1 { continue }
                 waiting[file] = nil
+                resumable[file] = nil
                 turns[file] = AgentLiveSession(id: file, provider: provider, started: date,
                                                lastActivity: max(date, turns[file]?.lastActivity ?? date),
                                                model: "", project: "", tokens: AgentTokens(), cost: 0)
@@ -156,15 +160,25 @@ final class AgentUsageStore {
                     waiting[file] = turn
                 }
             case .turnActive(let date):
-                guard tracksTurns else { continue }
-                settled[file] = nil
                 let moment = date ?? modified
-                if var turn = turns[file] ?? waiting.removeValue(forKey: file) {
+                if tracksTurns {
+                    settled[file] = nil
+                    if var turn = turns[file] ?? waiting.removeValue(forKey: file)
+                        ?? (provider == .antigravity ? resumable.removeValue(forKey: file) : nil) {
+                        turn.lastActivity = max(turn.lastActivity, moment)
+                        turns[file] = turn
+                    } else {
+                        turns[file] = AgentLiveSession(id: file, provider: provider, started: moment, lastActivity: moment,
+                                                       model: "", project: "", tokens: AgentTokens(), cost: 0)
+                    }
+                } else if provider == .antigravity, let target = parent {
+                    guard var turn = turns[target] ?? waiting[target] ?? resumable[target],
+                          moment >= turn.started.addingTimeInterval(-1) else { continue }
+                    settled[target] = nil
+                    waiting[target] = nil
+                    resumable[target] = nil
                     turn.lastActivity = max(turn.lastActivity, moment)
-                    turns[file] = turn
-                } else {
-                    turns[file] = AgentLiveSession(id: file, provider: provider, started: moment, lastActivity: moment,
-                                                   model: "", project: "", tokens: AgentTokens(), cost: 0)
+                    turns[target] = turn
                 }
             case .turnSettled(let date):
                 guard tracksTurns, var turn = turns[file] ?? waiting.removeValue(forKey: file) else { continue }
@@ -176,8 +190,14 @@ final class AgentUsageStore {
                 settled[file] = nil
                 // A turn that went quiet on the way ends as the whole turn.
                 let quiet = waiting.removeValue(forKey: file)
-                guard let turn = turns.removeValue(forKey: file) ?? quiet, completed, reportsTransitions else { continue }
+                guard let turn = turns.removeValue(forKey: file) ?? quiet else { continue }
                 let end = date ?? modified
+                if provider == .antigravity && now.timeIntervalSince(max(turn.lastActivity, end)) < Self.resumeWindow(for: provider) {
+                    var stashed = turn
+                    stashed.lastActivity = max(stashed.lastActivity, end)
+                    resumable[file] = stashed
+                }
+                guard completed, reportsTransitions else { continue }
                 guard now.timeIntervalSince(end) <= Self.lateEnd else { continue }
                 events.append(.finished(provider: provider,
                                         duration: max(0, duration ?? end.timeIntervalSince(turn.started)),
@@ -195,6 +215,7 @@ final class AgentUsageStore {
     @discardableResult
     func forget(file: String) -> Bool {
         waiting[file] = nil
+        resumable[file] = nil
         settled = settled.filter { $0.key != file && !$0.key.hasPrefix(file + "#") }
         var removed = turns.removeValue(forKey: file) != nil
         for key in turns.keys where key.hasPrefix(file + "#") {
@@ -203,6 +224,9 @@ final class AgentUsageStore {
         }
         for key in waiting.keys where key.hasPrefix(file + "#") {
             waiting.removeValue(forKey: key)
+        }
+        for key in resumable.keys where key.hasPrefix(file + "#") {
+            resumable.removeValue(forKey: key)
         }
         return removed
     }
@@ -318,17 +342,25 @@ final class AgentUsageStore {
         // Noted before the turn check, which skips a reply dated before its
         // turn started: the model answered all the same.
         replies[file] = max(replies[file] ?? record.date, record.date)
-        guard var turn = turns[file] ?? waiting[file],
-              record.date >= turn.started.addingTimeInterval(-1) else { return }
-        waiting[file] = nil
-        turn.tokens += delta
-        turn.cost += extra
-        turn.lastActivity = max(turn.lastActivity, record.date)
-        if !subagent {
-            if !record.model.isEmpty { turn.model = record.model }
-            if !record.project.isEmpty { turn.project = record.project }
+        func accumulate(into turn: inout AgentLiveSession) {
+            turn.tokens += delta
+            turn.cost += extra
+            turn.lastActivity = max(turn.lastActivity, record.date)
+            if !subagent {
+                if !record.model.isEmpty { turn.model = record.model }
+                if !record.project.isEmpty { turn.project = record.project }
+            }
         }
-        turns[file] = turn
+        if var turn = turns[file] ?? waiting[file],
+           record.date >= turn.started.addingTimeInterval(-1) {
+            waiting[file] = nil
+            accumulate(into: &turn)
+            turns[file] = turn
+        } else if record.provider == .antigravity, var turn = resumable[file],
+                  record.date >= turn.started.addingTimeInterval(-1) {
+            accumulate(into: &turn)
+            resumable[file] = turn
+        }
     }
 
     /// A copied Codex response may be missing the settings that selected its tier.
@@ -435,6 +467,7 @@ final class AgentUsageStore {
             waiting[file] = turn
         }
         waiting = waiting.filter { now.timeIntervalSince($0.value.lastActivity) < Self.resumeWindow(for: $0.value.provider) }
+        resumable = resumable.filter { now.timeIntervalSince($0.value.lastActivity) < Self.resumeWindow(for: $0.value.provider) }
         replies = replies.filter { turns[$0.key] != nil || waiting[$0.key] != nil }
     }
 
