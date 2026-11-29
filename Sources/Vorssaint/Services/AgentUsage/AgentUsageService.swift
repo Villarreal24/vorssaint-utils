@@ -76,6 +76,10 @@ final class AgentUsageService: ObservableObject {
     /// Checks in a row that Claude Code did not answer, counted again from
     /// zero once the Mac is back online.
     private var claudeAccountUnreachable = 0
+    private let antigravityAccountQueue = DispatchQueue(label: "com.vorssaint.antigravity-limits", qos: .utility)
+    private var antigravityAccountInFlight = false
+    private var antigravityAccountAttempted = Date.distantPast
+    private var antigravityAccountFailures = 0
     /// Whether the Mac has a network, as the reading queue last heard.
     private var online = true
     /// The AI page is on the island, which asks Claude Code more often.
@@ -110,6 +114,10 @@ final class AgentUsageService: ObservableObject {
     private var antigravityQuotaPath: String?
     private var antigravityQuotaModified: Date?
     private var antigravityQuotaReading: AgentAntigravityQuota.Reading?
+    private var antigravityHistoryModified: Date?
+    private var antigravityHistoryLimits: AgentLimits?
+    private var antigravityAccountLimits: AgentLimits?
+    private var antigravityAccountPlan: AgentPlan?
     private var antigravityPlan: AgentPlan?
     private var shippedPrices: AgentPriceList?
     private var previousLimits: [AgentProvider: AgentLimits] = [:]
@@ -151,6 +159,7 @@ final class AgentUsageService: ObservableObject {
         }
         syncPrices()
         refreshClaudeLimits()
+        refreshAntigravityLimits()
     }
 
     /// Stops reading while the island is away, as with the display asleep or
@@ -164,6 +173,7 @@ final class AgentUsageService: ObservableObject {
         guard running, !paused else { return }
         paused = true
         cancelClaudeLimits()
+        antigravityAccountAttempted = .distantPast
         timer?.invalidate()
         timer = nil
         queue.async { [self] in
@@ -203,6 +213,9 @@ final class AgentUsageService: ObservableObject {
         claudeAccountAttempted = .distantPast
         claudeAccountFailure = nil
         claudeAccountUnreachable = 0
+        antigravityAccountInFlight = false
+        antigravityAccountAttempted = .distantPast
+        antigravityAccountFailures = 0
         online = true
         paused = false
         session += 1
@@ -237,6 +250,10 @@ final class AgentUsageService: ObservableObject {
             antigravityQuotaPath = nil
             antigravityQuotaModified = nil
             antigravityQuotaReading = nil
+            antigravityHistoryModified = nil
+            antigravityHistoryLimits = nil
+            antigravityAccountLimits = nil
+            antigravityAccountPlan = nil
             antigravityPlan = nil
             savedMark = nil
             lastSave = .distantPast
@@ -261,10 +278,13 @@ final class AgentUsageService: ObservableObject {
         if !preview { pageVisible = true }
         guard running else { return }
         refreshClaudeLimits(pageShows: true)
+        refreshAntigravityLimits(pageShows: true)
         queue.async { [self] in
             guard readerSession >= 0 else { return }
+            let now = Date()
             readClaudePlan()
-            readClaudeApp(now: Date())
+            readClaudeApp(now: now)
+            readAntigravityQuota(now: now)
             checkLimits()
             publish()
         }
@@ -677,6 +697,7 @@ final class AgentUsageService: ObservableObject {
         guard running else { return }
         syncPrices()
         refreshClaudeLimits()
+        refreshAntigravityLimits()
         queue.async { [self] in
             guard readerSession >= 0 else { return }
             let now = Date()
@@ -787,11 +808,10 @@ final class AgentUsageService: ObservableObject {
         guard store.reportsTransitions else { return }
         let threshold = NotchAgentSupport.limitThreshold() ?? NotchAgentSupport.defaultLimitThreshold
         for (provider, limits) in store.limits {
-            if provider == .antigravity, limits.source == .antigravityApp {
+            if provider == .antigravity {
                 let now = Date()
-                if now.timeIntervalSince(limits.observedAt) >= AgentAntigravityQuota.freshness { continue }
                 let lastAntigravity = store.records.lazy.filter { $0.provider == .antigravity }.map(\.date).max()
-                if let lastAntigravity, lastAntigravity.timeIntervalSince(limits.observedAt) > 60 { continue }
+                if AgentAntigravityQuota.isStale(limits, lastActivity: lastAntigravity, now: now) { continue }
             }
             for window in AgentLimitSupport.crossings(previous: previousLimits[provider], current: limits,
                                                       threshold: threshold) {
@@ -898,36 +918,88 @@ final class AgentUsageService: ObservableObject {
         }
     }
 
-    /// Reads Antigravity IDE's synced local quota when its `state.vscdb` changes,
-    /// and re-evaluates expiration against `now` on every tick. Runs on `queue`.
+    /// Reads Antigravity's live CLI snapshot, CodexBar's local history JSON,
+    /// and Antigravity IDE's `state.vscdb`, preferring the freshest source and
+    /// re-evaluating expiration against `now` on every tick. Runs on `queue`.
     private func readAntigravityQuota(now: Date) {
         guard enabled.contains(.antigravity) else {
             store.clearLimits(.antigravity)
             antigravityQuotaPath = nil
             antigravityQuotaModified = nil
             antigravityQuotaReading = nil
+            antigravityHistoryModified = nil
+            antigravityHistoryLimits = nil
+            antigravityAccountLimits = nil
+            antigravityAccountPlan = nil
             antigravityPlan = nil
             return
         }
-        guard let url = AgentAntigravityQuota.databaseURL(home: home),
-              let modified = AgentAntigravityQuota.modified(at: url) else {
-            store.clearLimits(.antigravity)
+        if let url = AgentAntigravityQuota.databaseURL(home: home),
+           let modified = AgentAntigravityQuota.modified(at: url) {
+            if url.path != antigravityQuotaPath || modified != antigravityQuotaModified {
+                antigravityQuotaPath = url.path
+                antigravityQuotaModified = modified
+                antigravityQuotaReading = AgentAntigravityQuota.read(from: url, observedAt: modified)
+            }
+        } else {
             antigravityQuotaPath = nil
             antigravityQuotaModified = nil
             antigravityQuotaReading = nil
-            antigravityPlan = nil
-            return
         }
-        if url.path != antigravityQuotaPath || modified != antigravityQuotaModified {
-            antigravityQuotaPath = url.path
-            antigravityQuotaModified = modified
-            antigravityQuotaReading = AgentAntigravityQuota.read(from: url, observedAt: modified)
+
+        let historyURL = AgentAntigravityQuota.codexBarHistoryURL(home: home)
+        let historyMod = (try? historyURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        if historyMod != antigravityHistoryModified {
+            antigravityHistoryModified = historyMod
+            antigravityHistoryLimits = historyMod == nil ? nil
+                : (try? Data(contentsOf: historyURL)).flatMap { AgentAntigravityQuota.parseCodexBarHistory($0, now: now) }
         }
-        antigravityPlan = antigravityQuotaReading?.plan
-        if let reading = antigravityQuotaReading, let limits = AgentAntigravityQuota.limits(from: reading, now: now) {
-            store.setLimits(limits)
+
+        antigravityPlan = antigravityAccountPlan ?? antigravityQuotaReading?.plan
+        let ideLimits = antigravityQuotaReading.flatMap { AgentAntigravityQuota.limits(from: $0, now: now) }
+        if let best = AgentAntigravityQuota.bestLimits(account: antigravityAccountLimits,
+                                                      history: antigravityHistoryLimits,
+                                                      ide: ideLimits, now: now) {
+            store.setLimits(best)
         } else {
             store.clearLimits(.antigravity)
+        }
+    }
+
+    // Main thread. Refreshes live Antigravity quota from CodexBarCLI when installed.
+    func refreshAntigravityLimits(now: Date = Date(), pageShows: Bool = false) {
+        guard running, !paused, online, providers.contains(.antigravity), !antigravityAccountInFlight,
+              NotchAgentSupport.limitsInUse(pageShown: pageVisible || pageShows) else { return }
+        let interval = AgentAntigravityQuota.cliInterval(failed: antigravityAccountFailures > 0,
+                                                         repeated: antigravityAccountFailures,
+                                                         pageVisible: pageVisible || pageShows)
+        guard now.timeIntervalSince(antigravityAccountAttempted) >= interval else { return }
+        guard let executable = AgentAntigravityQuota.codexBarCLIExecutable(
+            home: home, searchPath: ProcessInfo.processInfo.environment["PATH"]) else { return }
+        antigravityAccountAttempted = now
+        antigravityAccountInFlight = true
+        let session = self.session
+        antigravityAccountQueue.async { [weak self] in
+            let data = AgentAntigravityQuota.fetchCodexBarCLI(executable: executable)
+            let finishedAt = Date()
+            let parsed = data.flatMap { AgentAntigravityQuota.parseCodexBarCLI($0, now: finishedAt) }
+            DispatchQueue.main.async {
+                guard let self, self.running, !self.paused, self.session == session else { return }
+                self.antigravityAccountInFlight = false
+                guard let parsed else {
+                    self.antigravityAccountFailures += 1
+                    return
+                }
+                self.antigravityAccountFailures = 0
+                self.queue.async {
+                    guard self.readerSession == session, self.enabled.contains(.antigravity) else { return }
+                    self.antigravityAccountLimits = parsed.limits
+                    if let plan = parsed.plan { self.antigravityAccountPlan = plan }
+                    self.readAntigravityQuota(now: Date())
+                    self.checkLimits()
+                    self.schedulePublish()
+                }
+            }
         }
     }
 
@@ -1005,7 +1077,10 @@ final class AgentUsageService: ObservableObject {
     private func networkChanged(online: Bool) {
         guard online != self.online else { return }
         self.online = online
-        if online { claudeAccountUnreachable = 0 }
+        if online {
+            claudeAccountUnreachable = 0
+            antigravityAccountFailures = 0
+        }
     }
 
     // MARK: Prices

@@ -420,10 +420,7 @@ enum NotchAgentSupport {
         let age = now.timeIntervalSince(limits.observedAt)
         if account { return age >= accountStaleness }
         if provider == .claude { return age >= AgentClaudeAppUsage.freshness }
-        if provider == .antigravity {
-            if age >= AgentAntigravityQuota.freshness { return true }
-            if let lastActivity, lastActivity.timeIntervalSince(limits.observedAt) > 60 { return true }
-        }
+        if provider == .antigravity { return AgentAntigravityQuota.isStale(limits, lastActivity: lastActivity, now: now) }
         return false
     }
 

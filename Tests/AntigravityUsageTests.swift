@@ -961,6 +961,79 @@ enum AntigravityUsageTests {
                         && cachedSnap.antigravityBlock == blockSnap.antigravityBlock
                         && AgentUsageSummary.movesWithClock(blockSnap, now: now),
                      "AgentUsageSummary and AgentUsageStore compute 5-hour antigravityBlock and mark clock sensitivity")
+
+        // Case 6: CodexBar Antigravity history JSON (preferredAccountKey + legacy expired windows + active session/weekly).
+        let iso = ISO8601DateFormatter()
+        let historySessionCaptured = iso.string(from: now.addingTimeInterval(-90))
+        let historyWeeklyCaptured = iso.string(from: now.addingTimeInterval(-120))
+        let historySessionReset = iso.string(from: now.addingTimeInterval(3_200))
+        let historyWeeklyReset = iso.string(from: now.addingTimeInterval(4 * 86_400))
+        let historyPast = iso.string(from: now.addingTimeInterval(-7 * 86_400))
+        let historyJSON = Data("""
+        {
+          "version": 1,
+          "preferredAccountKey": "acct-a",
+          "accounts": {
+            "acct-a": [
+              {"name": "antigravityClaudeGPT", "windowMinutes": 0, "entries": [{"capturedAt": "\(historyPast)", "resetsAt": "\(historyPast)", "usedPercent": 0}]},
+              {"name": "session", "windowMinutes": 300, "entries": [{"capturedAt": "\(historySessionCaptured)", "resetsAt": "\(historySessionReset)", "usedPercent": 68.08}]},
+              {"name": "weekly", "windowMinutes": 10080, "entries": [{"capturedAt": "\(historyWeeklyCaptured)", "resetsAt": "\(historyWeeklyReset)", "usedPercent": 43.12}]}
+            ]
+          }
+        }
+        """.utf8)
+        let historyLimits = AgentAntigravityQuota.parseCodexBarHistory(historyJSON, now: now)
+        suite.expect(historyLimits?.source == .antigravityApp
+                        && historyLimits?.windows.map(\.kind) == [.session, .weekly]
+                        && historyLimits?.windows.map(\.scope) == [nil, nil]
+                        && abs((historyLimits?.windows[0].usedPercent ?? 0) - 68.08) < 0.01
+                        && abs((historyLimits?.windows[1].usedPercent ?? 0) - 43.12) < 0.01
+                        && AgentAntigravityQuota.parseCodexBarHistory(Data("{}".utf8), now: now) == nil,
+                     "CodexBar history parser extracts active session/weekly windows and drops legacy expired entries")
+
+        // Case 7: CodexBarCLI JSON output (extraRateWindows + epoch-0 inactive Claude/GPT pools + primary/secondary fallback).
+        let cliUpdated = iso.string(from: now.addingTimeInterval(-20))
+        let cliJSON = Data("""
+        [
+          {
+            "provider": "antigravity",
+            "source": "cli",
+            "usage": {
+              "updatedAt": "\(cliUpdated)",
+              "extraRateWindows": [
+                {"title": "Gemini 5-hour", "window": {"usedPercent": 70.39, "windowMinutes": 300, "resetsAt": "\(historySessionReset)"}},
+                {"title": "Gemini weekly", "window": {"usedPercent": 43.86, "windowMinutes": 10080, "resetsAt": "\(historyWeeklyReset)"}},
+                {"title": "Claude/GPT 5-hour", "window": {"usedPercent": 0, "windowMinutes": 300, "resetsAt": "1970-01-01T00:00:00Z"}},
+                {"title": "Claude/GPT weekly", "window": {"usedPercent": 0, "windowMinutes": 10080, "resetsAt": "1970-01-01T00:00:00Z"}}
+              ],
+              "primary": {"usedPercent": 70.39, "windowMinutes": 300, "resetsAt": "\(historySessionReset)"}
+            }
+          }
+        ]
+        """.utf8)
+        let cliParsed = AgentAntigravityQuota.parseCodexBarCLI(cliJSON, now: now)
+        suite.expect(cliParsed?.limits.source == .account
+                        && cliParsed?.limits.windows.map(\.kind) == [.session, .weekly]
+                        && cliParsed?.limits.windows.map(\.scope) == [nil, nil]
+                        && abs((cliParsed?.limits.windows[0].usedPercent ?? 0) - 70.39) < 0.01
+                        && abs((cliParsed?.limits.windows[1].usedPercent ?? 0) - 43.86) < 0.01,
+                     "CodexBarCLI parser promotes active session/weekly windows over epoch-0 placeholders")
+
+        let cliFallbackJSON = Data("""
+        [{"provider":"antigravity","usage":{"updatedAt":"\(cliUpdated)","primary":{"usedPercent":15,"windowMinutes":300,"resetsAt":"\(historySessionReset)"},"secondary":{"usedPercent":25,"windowMinutes":10080,"resetsAt":"\(historyWeeklyReset)"}}}]
+        """.utf8)
+        let cliFallback = AgentAntigravityQuota.parseCodexBarCLI(cliFallbackJSON, now: now)
+        suite.expect(cliFallback?.limits.windows.map(\.kind) == [.session, .weekly]
+                        && AgentAntigravityQuota.parseCodexBarCLI(Data("[]".utf8), now: now) == nil,
+                     "CodexBarCLI parser falls back to primary/secondary when extraRateWindows is absent")
+
+        // Case 8: bestLimits prefers recent .account, otherwise newest observation across history and IDE.
+        let pickedAccount = AgentAntigravityQuota.bestLimits(account: cliParsed?.limits, history: historyLimits,
+                                                             ide: starterLimits, now: now)
+        let pickedHistory = AgentAntigravityQuota.bestLimits(account: nil, history: historyLimits,
+                                                             ide: starterLimits, now: now)
+        suite.expect(pickedAccount == cliParsed?.limits && pickedHistory == historyLimits,
+                     "bestLimits prefers recent live account reading, then newest local history over older IDE state")
     }
 
     private static func hybridLimitsCardAndStaleness(_ suite: TestSuite) {
@@ -976,13 +1049,18 @@ enum AntigravityUsageTests {
         let staleLimits = AgentLimits(provider: .antigravity, windows: freshLimits.windows,
                                       observedAt: staleObserved, source: .antigravityApp)
 
+        let accountLimits = AgentLimits(provider: .antigravity, windows: freshLimits.windows,
+                                        observedAt: freshObserved, source: .account)
+
         suite.expect(!NotchAgentSupport.limitsAreStale(freshLimits, provider: .antigravity, account: false,
-                                                       lastActivity: freshObserved.addingTimeInterval(30), now: now)
+                                                       lastActivity: freshObserved.addingTimeInterval(120), now: now)
+                        && !NotchAgentSupport.limitsAreStale(accountLimits, provider: .antigravity, account: false,
+                                                            lastActivity: freshObserved.addingTimeInterval(120), now: now)
                         && NotchAgentSupport.limitsAreStale(staleLimits, provider: .antigravity, account: false,
                                                             lastActivity: nil, now: now)
                         && NotchAgentSupport.limitsAreStale(freshLimits, provider: .antigravity, account: false,
-                                                            lastActivity: freshObserved.addingTimeInterval(120), now: now),
-                     "Antigravity limits turn stale after 30 minutes or whenever newer CLI/IDE activity occurred")
+                                                            lastActivity: freshObserved.addingTimeInterval(11 * 60), now: now),
+                     "Antigravity limits stay bright for live account or within 10m grace, and turn stale after 30m or >10m newer activity")
 
         let twoWeeklyPools = AgentLimits(provider: .antigravity, windows: [
             AgentLimitWindow(id: "antigravity.claude.weekly", kind: .weekly, minutes: 10_080, scope: "Claude",

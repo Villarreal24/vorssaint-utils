@@ -11,8 +11,15 @@ enum AgentAntigravityQuota {
     /// Readings older than this may have missed activity from `agy` CLI or other
     /// sessions and are presented as stale.
     static let freshness: TimeInterval = 30 * 60
+    static let passiveActivityGrace: TimeInterval = 10 * 60
+    static let cliVisibleFreshness: TimeInterval = 60
+    static let cliBackgroundFreshness: TimeInterval = 5 * 60
+    static let cliRetryAfter: TimeInterval = 5 * 60
+    static let cliSettledRetry: TimeInterval = 30 * 60
+    static let cliTimeout: TimeInterval = 15
     static let databaseKey = "antigravityUnifiedStateSync.userStatus"
     private static let sentinelKey = "userStatusSentinelKey"
+    private static let maximumHistoryBytes = 8 << 20
 
     struct ModelQuota: Equatable {
         let model: String
@@ -180,7 +187,291 @@ enum AgentAntigravityQuota {
                            source: .antigravityApp)
     }
 
+    // MARK: - CodexBar Local History & Live CLI
+
+    static func codexBarHistoryURL(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
+        home.appending(path: "Library/Application Support/com.steipete.codexbar/history/antigravity.json",
+                       directoryHint: .notDirectory)
+    }
+
+    static func codexBarCLIExecutable(apps: [URL] = [],
+                                      home: URL = FileManager.default.homeDirectoryForCurrentUser,
+                                      searchPath: String? = ProcessInfo.processInfo.environment["PATH"]) -> URL? {
+        var candidates: [URL] = [
+            URL(fileURLWithPath: "/Applications/CodexBar.app/Contents/Helpers/CodexBarCLI"),
+            home.appending(path: "Applications/CodexBar.app/Contents/Helpers/CodexBarCLI", directoryHint: .notDirectory)
+        ]
+        for app in apps {
+            candidates.append(app.appending(path: "Contents/Helpers/CodexBarCLI", directoryHint: .notDirectory))
+        }
+        let folders = ["/opt/homebrew/bin", "/usr/local/bin", home.appending(path: ".local/bin").path]
+            + (searchPath ?? "").split(separator: ":").map(String.init).filter { $0.hasPrefix("/") }
+        candidates += folders.map { URL(fileURLWithPath: $0, isDirectory: true).appending(path: "codexbar") }
+        return candidates.first { url in
+            var directory: ObjCBool = false
+            return FileManager.default.fileExists(atPath: url.path, isDirectory: &directory)
+                && !directory.boolValue
+                && FileManager.default.isExecutableFile(atPath: url.path)
+        }
+    }
+
+    static func cliInterval(failed: Bool, repeated: Int, pageVisible: Bool) -> TimeInterval {
+        guard failed else { return pageVisible ? cliVisibleFreshness : cliBackgroundFreshness }
+        return min(cliSettledRetry, cliRetryAfter * Double(1 << min(3, max(0, repeated - 1))))
+    }
+
+    static func isStale(_ limits: AgentLimits, lastActivity: Date?, now: Date) -> Bool {
+        let age = now.timeIntervalSince(limits.observedAt)
+        if age >= freshness { return true }
+        if limits.source == .antigravityApp, let lastActivity,
+           lastActivity.timeIntervalSince(limits.observedAt) > passiveActivityGrace {
+            return true
+        }
+        return false
+    }
+
+    static func bestLimits(account: AgentLimits?, history: AgentLimits?, ide: AgentLimits?, now: Date) -> AgentLimits? {
+        let validAccount = currentLimits(account, now: now)
+        if let validAccount, now.timeIntervalSince(validAccount.observedAt) < freshness {
+            return validAccount
+        }
+        return [validAccount, currentLimits(history, now: now), currentLimits(ide, now: now)]
+            .compactMap { $0 }
+            .max { $0.observedAt < $1.observedAt }
+    }
+
+    static func parseCodexBarHistory(_ data: Data, now: Date) -> AgentLimits? {
+        guard data.count <= maximumHistoryBytes,
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              (json["version"] as? NSNumber)?.intValue == 1 else { return nil }
+        let accounts = json["accounts"] as? [String: Any] ?? [:]
+        let preferredKey = json["preferredAccountKey"] as? String
+
+        var candidateLists: [[[String: Any]]] = []
+        if let preferredKey, let list = accounts[preferredKey] as? [[String: Any]] {
+            candidateLists.append(list)
+        } else {
+            for value in accounts.values {
+                if let list = value as? [[String: Any]] { candidateLists.append(list) }
+            }
+        }
+        if candidateLists.isEmpty, let unscoped = json["unscoped"] as? [[String: Any]] {
+            candidateLists.append(unscoped)
+        }
+
+        var best: AgentLimits?
+        for list in candidateLists {
+            guard let parsed = parseCodexBarHistoryWindows(list, now: now) else { continue }
+            if best == nil || parsed.observedAt > best!.observedAt { best = parsed }
+        }
+        return best
+    }
+
+    static func parseCodexBarCLI(_ data: Data, now: Date) -> (limits: AgentLimits, plan: AgentPlan?)? {
+        guard !data.isEmpty, let jsonObject = try? JSONSerialization.jsonObject(with: data) else { return nil }
+        let items: [[String: Any]]
+        if let array = jsonObject as? [[String: Any]] {
+            items = array
+        } else if let dict = jsonObject as? [String: Any] {
+            items = [dict]
+        } else {
+            return nil
+        }
+
+        guard let entry = items.first(where: { ($0["provider"] as? String)?.lowercased() == "antigravity" })
+                ?? (items.count == 1 ? items.first : nil),
+              let usage = entry["usage"] as? [String: Any] else { return nil }
+
+        let observedAt = (usage["updatedAt"] as? String).flatMap(parseISO8601) ?? now
+        guard observedAt <= now.addingTimeInterval(300), now.timeIntervalSince(observedAt) < 7 * 86_400 else {
+            return nil
+        }
+
+        let identity = usage["identity"] as? [String: Any]
+        let planName = normalizePlan(tierID: identity?["plan"] as? String ?? usage["loginMethod"] as? String,
+                                     displayName: identity?["plan"] as? String)
+        let plan = planName.map { AgentPlan(name: $0, monthlyPrice: nil) }
+
+        var candidates: [CLICandidate] = []
+        if let extra = usage["extraRateWindows"] as? [[String: Any]] {
+            for item in extra {
+                guard let window = item["window"] as? [String: Any],
+                      let parsed = parseCodexBarWindow(window, title: item["title"] as? String, now: now) else { continue }
+                candidates.append(CLICandidate(kind: parsed.kind, minutes: parsed.minutes,
+                                               usedPercent: parsed.usedPercent, resetsAt: parsed.resetsAt,
+                                               family: (item["title"] as? String).flatMap(modelFamily)))
+            }
+        }
+        if candidates.isEmpty {
+            let labels = entry["rateWindowLabels"] as? [String: Any]
+            for (slot, defaultMinutes, labelKey) in [("primary", 300, "primary"), ("secondary", 10_080, "secondary")] {
+                if let window = usage[slot] as? [String: Any],
+                   let parsed = parseCodexBarWindow(window, title: nil, defaultMinutes: defaultMinutes, now: now) {
+                    let label = labels?[labelKey] as? String
+                    candidates.append(CLICandidate(kind: parsed.kind, minutes: parsed.minutes,
+                                                   usedPercent: parsed.usedPercent, resetsAt: parsed.resetsAt,
+                                                   family: label.flatMap(modelFamily)))
+                }
+            }
+        }
+        guard !candidates.isEmpty else { return nil }
+
+        var windows: [AgentLimitWindow] = []
+        for kind in [AgentLimitWindow.Kind.session, .weekly, .other] {
+            let matching = candidates.filter { $0.kind == kind }
+            guard !matching.isEmpty else { continue }
+            let activeNonZero = matching.filter { $0.usedPercent > 0 || $0.resetsAt != nil }
+            let pool = activeNonZero.isEmpty ? matching : activeNonZero
+            let activeFamilies = Set(pool.filter { $0.usedPercent > 0 }.compactMap(\.family))
+            if activeFamilies.count > 1 {
+                for family in activeFamilies.sorted() {
+                    let familyCandidates = pool.filter { $0.family == family }
+                    if let chosen = pickBestCodexBarCandidate(familyCandidates, kind: kind, scope: family) {
+                        windows.append(chosen)
+                    }
+                }
+            } else if let chosen = pickBestCodexBarCandidate(pool, kind: kind, scope: nil) {
+                windows.append(chosen)
+            }
+        }
+
+        guard !windows.isEmpty else { return nil }
+        return (AgentLimits(provider: .antigravity, windows: windows, observedAt: observedAt, source: .account), plan)
+    }
+
+    static func fetchCodexBarCLI(executable: URL, timeout: TimeInterval = cliTimeout) -> Data? {
+        let process = Process()
+        let stdout = Pipe()
+        process.executableURL = executable
+        process.arguments = ["usage", "--provider", "antigravity", "--format", "json", "--no-color"]
+        process.standardOutput = stdout
+        process.standardError = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+
+        let done = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in done.signal() }
+        do {
+            try process.run()
+        } catch {
+            return nil
+        }
+
+        var output = Data()
+        let readGroup = DispatchGroup()
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            output = stdout.fileHandleForReading.readDataToEndOfFile()
+            readGroup.leave()
+        }
+
+        if done.wait(timeout: .now() + timeout) == .timedOut {
+            process.terminate()
+            _ = done.wait(timeout: .now() + 1)
+            _ = readGroup.wait(timeout: .now() + 1)
+            return nil
+        }
+        _ = readGroup.wait(timeout: .now() + 2)
+        guard process.terminationStatus == 0, !output.isEmpty else { return nil }
+        return output
+    }
+
     // MARK: - Helpers
+
+    private static func currentLimits(_ limits: AgentLimits?, now: Date) -> AgentLimits? {
+        guard var limits, limits.observedAt <= now.addingTimeInterval(300),
+              now.timeIntervalSince(limits.observedAt) < 7 * 86_400 else { return nil }
+        limits.windows.removeAll { $0.resetsAt.map { $0 <= now } ?? false }
+        return limits.windows.isEmpty ? nil : limits
+    }
+
+    private static func parseCodexBarHistoryWindows(_ list: [[String: Any]], now: Date) -> AgentLimits? {
+        var byKind: [AgentLimitWindow.Kind: (window: AgentLimitWindow, capturedAt: Date)] = [:]
+        for item in list {
+            let name = (item["name"] as? String)?.lowercased() ?? ""
+            let windowMinutes = (item["windowMinutes"] as? NSNumber)?.intValue ?? 0
+            guard let entries = item["entries"] as? [[String: Any]], let latest = entries.last,
+                  let capturedStr = latest["capturedAt"] as? String, let capturedAt = parseISO8601(capturedStr),
+                  capturedAt <= now.addingTimeInterval(300), now.timeIntervalSince(capturedAt) < 7 * 86_400,
+                  let rawUsed = (latest["usedPercent"] as? NSNumber)?.doubleValue, rawUsed.isFinite else { continue }
+            let resetsAt = (latest["resetsAt"] as? String).flatMap(parseISO8601).flatMap {
+                $0.timeIntervalSince1970 > 86_400 ? $0 : nil
+            }
+            if let resetsAt, resetsAt <= now { continue }
+
+            let kind: AgentLimitWindow.Kind
+            let minutes: Int
+            if name == "session" || (windowMinutes > 0 && windowMinutes <= 720) {
+                kind = .session
+                minutes = windowMinutes > 0 ? windowMinutes : 300
+            } else if name == "weekly" || windowMinutes > 720 {
+                kind = .weekly
+                minutes = windowMinutes > 0 ? windowMinutes : 10_080
+            } else {
+                continue
+            }
+
+            let usedPercent = min(100, max(0, rawUsed))
+            let window = AgentLimitWindow(id: "antigravity.\(kind.rawValue)", kind: kind, minutes: minutes,
+                                          scope: nil, usedPercent: usedPercent, resetsAt: resetsAt)
+            if let existing = byKind[kind] {
+                if usedPercent > existing.window.usedPercent
+                    || (usedPercent == existing.window.usedPercent && capturedAt > existing.capturedAt) {
+                    byKind[kind] = (window, capturedAt)
+                }
+            } else {
+                byKind[kind] = (window, capturedAt)
+            }
+        }
+        guard !byKind.isEmpty else { return nil }
+        let ordered = [AgentLimitWindow.Kind.session, .weekly, .other].compactMap { byKind[$0] }
+        let observedAt = ordered.map(\.capturedAt).max() ?? now
+        return AgentLimits(provider: .antigravity, windows: ordered.map(\.window), observedAt: observedAt,
+                           source: .antigravityApp)
+    }
+
+    private static func parseCodexBarWindow(_ window: [String: Any], title: String?,
+                                            defaultMinutes: Int = 300, now: Date)
+        -> (kind: AgentLimitWindow.Kind, minutes: Int, usedPercent: Double, resetsAt: Date?)? {
+        guard let rawUsed = (window["usedPercent"] as? NSNumber)?.doubleValue, rawUsed.isFinite else { return nil }
+        let resetsAt = (window["resetsAt"] as? String).flatMap(parseISO8601).flatMap {
+            $0.timeIntervalSince1970 > 86_400 ? $0 : nil
+        }
+        if let resetsAt, resetsAt <= now { return nil }
+        let rawMinutes = (window["windowMinutes"] as? NSNumber)?.intValue ?? defaultMinutes
+        let minutes = rawMinutes > 0 ? rawMinutes : defaultMinutes
+        let lowerTitle = title?.lowercased() ?? ""
+        let kind: AgentLimitWindow.Kind = (minutes <= 720 || lowerTitle.contains("5-hour")) ? .session : .weekly
+        return (kind, minutes, min(100, max(0, rawUsed)), resetsAt)
+    }
+
+    private struct CLICandidate {
+        let kind: AgentLimitWindow.Kind
+        let minutes: Int
+        let usedPercent: Double
+        let resetsAt: Date?
+        let family: String?
+    }
+
+    private static func pickBestCodexBarCandidate(_ candidates: [CLICandidate], kind: AgentLimitWindow.Kind,
+                                                  scope: String?) -> AgentLimitWindow? {
+        guard let best = candidates.max(by: { lhs, rhs in
+            if lhs.usedPercent != rhs.usedPercent { return lhs.usedPercent < rhs.usedPercent }
+            if (lhs.resetsAt != nil) != (rhs.resetsAt != nil) { return lhs.resetsAt == nil }
+            return false
+        }) else { return nil }
+        let prefix = scope.map { "antigravity.\($0.lowercased())." } ?? "antigravity."
+        return AgentLimitWindow(id: prefix + kind.rawValue, kind: kind, minutes: best.minutes,
+                                scope: scope, usedPercent: best.usedPercent, resetsAt: best.resetsAt)
+    }
+
+    private static func parseISO8601(_ value: String) -> Date? {
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = fractional.date(from: value) { return date }
+        let basic = ISO8601DateFormatter()
+        basic.formatOptions = [.withInternetDateTime]
+        return basic.date(from: value)
+    }
 
     private static func readUserStatusValue(at url: URL) -> String? {
         if let direct = queryUserStatus(path: url.path, flags: SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX) {
