@@ -8,7 +8,7 @@ import SQLite3
 struct AgentAntigravityProgress: Equatable {
     var lastStepIdx: Int64 = -1
     var lastGenIdx: Int64 = -1
-    var openStepIdx: Int64?
+    var openStepIndices: Set<Int64> = []
     var loadedMeta = false
     var session = ""
     var project = ""
@@ -62,20 +62,20 @@ enum AgentAntigravityReader {
             loadMetadata(db: db, path: cursor.path, into: &cursor.antigravity)
         }
 
-        let stepFloor: Int64
-        if let openStep = cursor.antigravity.openStepIdx {
-            stepFloor = min(cursor.antigravity.lastStepIdx + 1, openStep)
-        } else {
-            stepFloor = cursor.antigravity.lastStepIdx + 1
-        }
-        let stepEvents = readSteps(db: db, from: stepFloor, progress: &cursor.antigravity,
-                                   shouldContinue: shouldContinue)
-        for payload in stepEvents {
+        let stepFloor = cursor.antigravity.openStepIndices.min()
+            .map { min(cursor.antigravity.lastStepIdx + 1, $0) }
+            ?? (cursor.antigravity.lastStepIdx + 1)
+        let (leading, trailingEnded) = readSteps(db: db, from: stepFloor, progress: &cursor.antigravity,
+                                                 shouldContinue: shouldContinue)
+        for payload in leading {
             emit(payload, line: line)
         }
 
         guard shouldContinue() else { return }
         readGenerations(db: db, cursor: cursor, since: horizon, shouldContinue: shouldContinue, line: line)
+        for payload in trailingEnded {
+            emit(payload, line: line)
+        }
     }
 
     /// Opens a SQLite database strictly read-only. Plain `SQLITE_OPEN_READONLY`
@@ -192,19 +192,25 @@ enum AgentAntigravityReader {
         let status: Int64
         let createdAt: TimeInterval?
         let completedAt: TimeInterval?
+        let hasToolCalls: Bool
     }
 
     private static func readSteps(db: OpaquePointer, from minIdx: Int64,
                                   progress: inout AgentAntigravityProgress,
-                                  shouldContinue: () -> Bool) -> [[String: Any]] {
+                                  shouldContinue: () -> Bool) -> (leading: [[String: Any]], trailingEnded: [[String: Any]]) {
         var stmt: OpaquePointer?
-        let sql = "SELECT idx, step_type, status, metadata FROM steps WHERE idx >= ? ORDER BY idx ASC"
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        var hasPayloadColumn = true
+        let sqlWithPayload = "SELECT idx, step_type, status, metadata, step_payload FROM steps WHERE idx >= ? ORDER BY idx ASC"
+        if sqlite3_prepare_v2(db, sqlWithPayload, -1, &stmt, nil) != SQLITE_OK {
+            hasPayloadColumn = false
+            let legacySQL = "SELECT idx, step_type, status, metadata FROM steps WHERE idx >= ? ORDER BY idx ASC"
+            guard sqlite3_prepare_v2(db, legacySQL, -1, &stmt, nil) == SQLITE_OK else { return ([], []) }
+        }
         defer { sqlite3_finalize(stmt) }
         sqlite3_bind_int64(stmt, 1, minIdx)
 
         var rows: [StepRow] = []
-        var nextOpenStep: Int64?
+        var nextOpenSteps = Set<Int64>()
         while shouldContinue() && sqlite3_step(stmt) == SQLITE_ROW {
             let idx = sqlite3_column_int64(stmt, 0)
             let stepType = sqlite3_column_int64(stmt, 1)
@@ -230,24 +236,59 @@ enum AgentAntigravityReader {
                     }
                 }
             }
+            let hasToolCalls = (stepType == 15 && hasPayloadColumn)
+                ? columnBlob(stmt, 4).map(plannerHasToolCalls) ?? false
+                : false
             if let createdAt {
                 progress.stepTimestamps[idx] = createdAt
                 if !responseID.isEmpty { progress.responseTimestamps[responseID] = createdAt }
             }
             if status == 1 || status == 2 {
-                nextOpenStep = min(nextOpenStep ?? idx, idx)
+                nextOpenSteps.insert(idx)
             }
-            if idx > progress.lastStepIdx || idx == progress.openStepIdx {
+            if idx > progress.lastStepIdx || progress.openStepIndices.contains(idx) {
                 rows.append(StepRow(idx: idx, stepType: stepType, status: status,
-                                    createdAt: createdAt, completedAt: completedAt))
+                                    createdAt: createdAt, completedAt: completedAt,
+                                    hasToolCalls: hasToolCalls))
             }
-            if idx > progress.lastStepIdx { progress.lastStepIdx = idx }
+            progress.lastStepIdx = max(progress.lastStepIdx, idx)
         }
-        progress.openStepIdx = nextOpenStep
+        progress.openStepIndices = nextOpenSteps
 
-        guard progress.parentSession.isEmpty else { return [] }
+        guard progress.parentSession.isEmpty else { return ([], []) }
         var events: [[String: Any]] = []
         let lastIdx = rows.last?.idx
+        func appendActive(at moment: TimeInterval?) {
+            var json: [String: Any] = [
+                "type": "turn",
+                "event": "active",
+                "session": progress.session,
+                "project": progress.project,
+                "parent": progress.parentSession,
+            ]
+            if let moment { json["timestamp"] = moment }
+            events.append(json)
+        }
+        func appendEnded(at moment: TimeInterval?, completed: Bool) {
+            let duration: TimeInterval?
+            if let started = progress.turnStarted, let moment, moment >= started {
+                duration = moment - started
+            } else {
+                duration = nil
+            }
+            progress.turnStarted = nil
+            var json: [String: Any] = [
+                "type": "turn",
+                "event": "ended",
+                "completed": completed,
+                "session": progress.session,
+                "project": progress.project,
+                "parent": progress.parentSession,
+            ]
+            if let moment { json["timestamp"] = moment }
+            if let duration { json["duration"] = duration }
+            events.append(json)
+        }
         for row in rows {
             if row.stepType == 14 {
                 let moment = row.createdAt ?? progress.stepTimestamps[row.idx]
@@ -261,57 +302,46 @@ enum AgentAntigravityReader {
                         "parent": progress.parentSession,
                         "timestamp": moment,
                     ]
-                    if row.idx == lastIdx && row.status >= 3 && nextOpenStep == nil {
+                    if row.idx == lastIdx && row.status >= 3 && nextOpenSteps.isEmpty {
                         json["session_only"] = false
                     }
                     events.append(json)
                 }
             } else if row.status == 1 || row.status == 2 {
-                let moment = row.createdAt ?? row.completedAt
-                var json: [String: Any] = [
-                    "type": "turn",
-                    "event": "active",
-                    "session": progress.session,
-                    "project": progress.project,
-                    "parent": progress.parentSession,
-                ]
-                if let moment { json["timestamp"] = moment }
-                events.append(json)
+                appendActive(at: row.createdAt ?? row.completedAt)
             } else if row.stepType == 15 && row.status >= 3 {
-                let isLastAndIdle = (row.idx == lastIdx) && nextOpenStep == nil
+                let isFinalReply = !row.hasToolCalls && row.idx == lastIdx && nextOpenSteps.isEmpty
                 let moment = row.completedAt ?? row.createdAt
-                if isLastAndIdle {
-                    let duration: TimeInterval?
-                    if let started = progress.turnStarted, let moment, moment >= started {
-                        duration = moment - started
-                    } else {
-                        duration = nil
-                    }
-                    progress.turnStarted = nil
-                    var json: [String: Any] = [
-                        "type": "turn",
-                        "event": "ended",
-                        "completed": row.status == 3,
-                        "session": progress.session,
-                        "project": progress.project,
-                        "parent": progress.parentSession,
-                    ]
-                    if let moment { json["timestamp"] = moment }
-                    if let duration { json["duration"] = duration }
-                    events.append(json)
-                } else if let moment {
-                    events.append([
-                        "type": "turn",
-                        "event": "active",
-                        "session": progress.session,
-                        "project": progress.project,
-                        "parent": progress.parentSession,
-                        "timestamp": moment,
-                    ])
+                if isFinalReply {
+                    appendEnded(at: moment, completed: row.status == 3)
+                } else {
+                    appendActive(at: moment)
+                }
+            } else if row.stepType == 101 && row.status == 3 {
+                appendActive(at: row.createdAt ?? row.completedAt)
+            } else if row.status >= 4 && row.idx == lastIdx && nextOpenSteps.isEmpty {
+                appendEnded(at: row.completedAt ?? row.createdAt, completed: false)
+            }
+        }
+        if events.last?["event"] as? String == "ended", let ended = events.popLast() {
+            return (events, [ended])
+        }
+        return (events, [])
+    }
+
+    /// Checks protobuf wire tags only (`field 20 -> field 7`) to detect planner tool calls
+    /// without decoding prompt text, model prose, or tool arguments.
+    private static func plannerHasToolCalls(_ data: Data) -> Bool {
+        var found = false
+        ProtobufWire.scan(data) { field, wire in
+            guard !found, field == 20, case .bytes(let planner) = wire else { return }
+            ProtobufWire.scan(planner) { innerField, innerWire in
+                if innerField == 7, case .bytes = innerWire {
+                    found = true
                 }
             }
         }
-        return events
+        return found
     }
 
     private static func readGenerations(db: OpaquePointer, cursor: AgentLogCursor, since horizon: Date,
