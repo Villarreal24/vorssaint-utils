@@ -174,6 +174,8 @@ struct AgentLimits: Equatable {
         case sessionLog
         /// Asked of the agent on request, which checks the account itself.
         case account
+        /// Saved locally on this Mac by Antigravity IDE.
+        case antigravityApp
     }
 
     let provider: AgentProvider

@@ -59,7 +59,7 @@ enum AgentUsageArchiveTests {
         let decoded = AgentUsageArchive.decode(data, build: build)
         suite.expect(decoded == contents, "saved progress reads back as it was written")
         var sourced = contents
-        sourced.store.limits = [AgentLimits.Source.sessionLog, .claudeApp, .account].map {
+        sourced.store.limits = [AgentLimits.Source.sessionLog, .claudeApp, .account, .antigravityApp].map {
             AgentLimits(provider: .codex, windows: [AgentLimitWindow(id: "test", kind: .session, minutes: 300,
                 scope: nil, usedPercent: 90, resetsAt: now.addingTimeInterval(18_000),
                 estimatedResetsAt: now.addingTimeInterval(9_000))], observedAt: now, source: $0)

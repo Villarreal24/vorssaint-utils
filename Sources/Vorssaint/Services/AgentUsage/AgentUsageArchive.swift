@@ -24,7 +24,7 @@ enum AgentUsageArchive {
 
     private static let fileName = "agent-usage.bin"
     private static let magic: [UInt8] = Array("VAUA".utf8)
-    private static let format = 11
+    private static let format = 12
 
     /// The parser and the store change between versions; what one build
     /// read is not taken for what another would have.
@@ -337,6 +337,7 @@ enum AgentUsageArchive {
             case .sessionLog: count(0)
             case .claudeApp: count(1)
             case .account: count(2)
+            case .antigravityApp: count(3)
             }
         }
 
@@ -525,6 +526,7 @@ enum AgentUsageArchive {
             case 0: source = .sessionLog
             case 1: source = .claudeApp
             case 2: source = .account
+            case 3: source = .antigravityApp
             default: throw Malformed()
             }
             return AgentLimits(provider: provider, windows: windows, observedAt: observed, source: source)

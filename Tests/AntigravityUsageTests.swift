@@ -12,6 +12,7 @@ enum AntigravityUsageTests {
         sqliteAndProtobufReader(suite)
         liveTurnLifecycle(suite)
         discoveryPollingAndArchive(suite)
+        quotaAndSessionBlocks(suite)
         settingsAndUITiles(suite)
     }
 
@@ -102,6 +103,16 @@ enum AntigravityUsageTests {
 
     private static func pbString(_ field: Int, _ text: String) -> Data {
         pbBytes(field, Data(text.utf8))
+    }
+
+    private static func pbFloat32(_ field: Int, _ value: Float) -> Data {
+        var out = Data()
+        var key = UInt64((field << 3) | 5)
+        while key >= 0x80 { out.append(UInt8(key & 0x7F) | 0x80); key >>= 7 }
+        out.append(UInt8(key))
+        var bits = value.bitPattern.littleEndian
+        withUnsafeBytes(of: &bits) { out.append(contentsOf: $0) }
+        return out
     }
 
     private static func trajectoryMetaBlob(workspaceURI: String, cascadeID: String) -> Data {
@@ -819,6 +830,136 @@ enum AntigravityUsageTests {
         let archive = AgentUsageArchive.Contents(providers: [.antigravity, .codex], store: AgentUsageStore.Saved(), cursors: [])
         let decoded = AgentUsageArchive.decode(AgentUsageArchive.encode(archive, build: "1.0-1"), build: "1.0-1")
         suite.expect(decoded?.providers == [.antigravity, .codex], "archive round-trips .antigravity provider set")
+    }
+
+    private static func quotaAndSessionBlocks(_ suite: TestSuite) {
+        let now = Date(timeIntervalSince1970: 1_795_900_000)
+        let observed = now.addingTimeInterval(-300)
+        let weekReset = Int64(now.addingTimeInterval(5 * 86_400).timeIntervalSince1970)
+        let sessionReset = Int64(now.addingTimeInterval(4 * 3_600).timeIntervalSince1970)
+
+        func userStatusEnvelope(tierID: String, tierName: String,
+                                models: [(name: String, remaining: Float?, reset: Int64)]) -> String {
+            var modelContainer = Data()
+            for entry in models {
+                var quota = pbBytes(2, pbVarint(1, UInt64(entry.reset)))
+                if let rem = entry.remaining {
+                    quota = pbFloat32(1, rem) + quota
+                }
+                modelContainer += pbBytes(1, pbString(1, entry.name) + pbBytes(15, quota))
+            }
+            let tier = pbString(1, tierID) + pbString(2, tierName)
+            let userStatus = pbString(3, "Private User Name") + pbString(7, "private@example.com")
+                + pbBytes(33, modelContainer) + pbBytes(36, tier)
+            let innerB64 = userStatus.base64EncodedString()
+            let entry = pbString(1, "userStatusSentinelKey") + pbBytes(2, pbString(1, innerB64))
+            return pbBytes(1, entry).base64EncodedString()
+        }
+
+        func makeStateDB(at url: URL, userStatusValue: String) -> Bool {
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            var db: OpaquePointer?
+            guard sqlite3_open(url.path, &db) == SQLITE_OK, let db else { return false }
+            defer { sqlite3_close(db) }
+            sqlite3_exec(db, "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value BLOB);", nil, nil, nil)
+            let insert = { (k: String, v: String) in
+                var stmt: OpaquePointer?
+                if sqlite3_prepare_v2(db, "INSERT INTO ItemTable (key, value) VALUES (?, ?);", -1, &stmt, nil) == SQLITE_OK {
+                    sqlite3_bind_text(stmt, 1, k, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+                    sqlite3_bind_text(stmt, 2, v, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+                    sqlite3_step(stmt)
+                }
+                sqlite3_finalize(stmt)
+            }
+            insert("antigravityUnifiedStateSync.userStatus", userStatusValue)
+            insert("antigravityUnifiedStateSync.oauthToken", "secret-token-never-read")
+            return true
+        }
+
+        let tempHome = FileManager.default.temporaryDirectory.appending(path: "vorss-agy-quota-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempHome) }
+        let ideStateURL = tempHome.appending(path: "Library/Application Support/Antigravity IDE/User/globalStorage/state.vscdb")
+
+        // Case 1: Starter tier with unified 7d weekly pool collapses into 1 clean plan-wide window.
+        let starterPayload = userStatusEnvelope(tierID: "free-tier", tierName: "Antigravity Starter Quota", models: [
+            ("Gemini 3.8 Flash (High)", 1.0, weekReset),
+            ("Claude Sonnet 4.6 (Thinking)", 1.0, weekReset),
+            ("GPT-OSS 120B (Medium)", 1.0, weekReset)
+        ])
+        suite.expect(makeStateDB(at: ideStateURL, userStatusValue: starterPayload), "synthetic state.vscdb fixture created")
+        let starterReading = AgentAntigravityQuota.read(from: ideStateURL, observedAt: observed)
+        let starterLimits = starterReading.flatMap { AgentAntigravityQuota.limits(from: $0, now: now) }
+        suite.expect(starterReading?.plan == AgentPlan(name: "Starter", monthlyPrice: nil)
+                        && starterLimits?.source == .antigravityApp
+                        && starterLimits?.windows.count == 1
+                        && starterLimits?.windows.first?.kind == .weekly
+                        && starterLimits?.windows.first?.scope == nil
+                        && starterLimits?.windows.first?.usedPercent == 0,
+                     "Starter tier with matching model quotas collapses into one plan-wide weekly window")
+        suite.expect(!FileManager.default.fileExists(atPath: ideStateURL.path + "-wal")
+                        && !FileManager.default.fileExists(atPath: ideStateURL.path + "-shm"),
+                     "read-only quota inspection leaves zero WAL/SHM sidecar files")
+
+        // Case 2: Diverging 5h session + 7d weekly pools and omitted remainingFraction (0.0 -> 100% used).
+        let mixedPayload = userStatusEnvelope(tierID: "pro-tier", tierName: "Antigravity Pro", models: [
+            ("Gemini 4 Neon (High)", 0.6, sessionReset),
+            ("Claude Opus 4.6 (Thinking)", nil, weekReset)
+        ])
+        if let mixed = AgentAntigravityQuota.parse(base64Value: mixedPayload, observedAt: observed),
+           let mixedLimits = AgentAntigravityQuota.limits(from: mixed, now: now) {
+            suite.expect(mixed.plan?.name == "Pro"
+                            && mixedLimits.windows.count == 2
+                            && mixedLimits.windows[0].kind == .session && mixedLimits.windows[0].scope == "Gemini"
+                            && abs(mixedLimits.windows[0].usedPercent - 40) < 0.1
+                            && mixedLimits.windows[1].kind == .weekly && mixedLimits.windows[1].scope == "Claude"
+                            && abs(mixedLimits.windows[1].usedPercent - 100) < 0.1,
+                         "diverging Gemini session and Claude weekly pools stay separate and omitted f1 reads as 100% used")
+        } else {
+            suite.expect(false, "mixed Antigravity quota reading parses cleanly")
+        }
+
+        // Case 3: Diverging weekly pools (Gemini 35% vs Claude 75%).
+        let weeklyPayload = userStatusEnvelope(tierID: "ultra-tier", tierName: "Antigravity Ultra", models: [
+            ("Gemini 4 Hydrogen", 0.65, weekReset),
+            ("Claude Sonnet 4.6", 0.25, weekReset)
+        ])
+        if let weekly = AgentAntigravityQuota.parse(base64Value: weeklyPayload, observedAt: observed),
+           let weeklyLimits = AgentAntigravityQuota.limits(from: weekly, now: now) {
+            suite.expect(weekly.plan?.name == "Ultra"
+                            && weeklyLimits.windows.count == 2
+                            && weeklyLimits.windows[0].scope == "Claude"
+                            && weeklyLimits.windows[1].scope == "Gemini",
+                         "diverging weekly pools emit separate family windows ordered by usage")
+        } else {
+            suite.expect(false, "diverging weekly pools parse cleanly")
+        }
+
+        // Case 4: Expired resets & corrupt payloads return nil cleanly.
+        let expiredPayload = userStatusEnvelope(tierID: "free-tier", tierName: "Antigravity Starter Quota", models: [
+            ("Gemini 3.8 Flash", 0.5, Int64(now.addingTimeInterval(-60).timeIntervalSince1970))
+        ])
+        let expiredReading = AgentAntigravityQuota.parse(base64Value: expiredPayload, observedAt: observed)
+        suite.expect(expiredReading?.plan?.name == "Starter"
+                        && expiredReading.flatMap { AgentAntigravityQuota.limits(from: $0, now: now) } == nil
+                        && AgentAntigravityQuota.parse(base64Value: "not-valid-base64!!!", observedAt: observed) == nil,
+                     "expired resets drop limits cleanly and malformed payloads return nil")
+
+        // Case 5: 5-hour rolling session block & movesWithClock for Antigravity (both full summary and cached store).
+        let agyRecord = AgentUsageRecord(provider: .antigravity, date: now.addingTimeInterval(-3600),
+                                         model: "gemini-4-neon", project: "demo", session: "s-agy-block",
+                                         tokens: AgentTokens(input: 1000, output: 200), cost: 0.42, savings: 0)
+        let blockSnap = AgentUsageSummary.snapshot(records: [agyRecord], limits: [:], live: [], plans: [:],
+                                                   providers: [.antigravity], now: now)
+        let cachedStore = AgentUsageStore()
+        cachedStore.apply([.usage(key: "agy-block-1", record: agyRecord,
+                                  billable: AgentBillable(tokens: agyRecord.tokens))],
+                          file: "agy-block.db", provider: .antigravity, tracksTurns: true, modified: now, now: now)
+        let cachedSnap = cachedStore.snapshot(plans: [:], providers: [.antigravity], now: now)
+        suite.expect(blockSnap.antigravityBlock != nil
+                        && abs((blockSnap.antigravityBlock?.totals.cost ?? 0) - 0.42) < 0.001
+                        && cachedSnap.antigravityBlock == blockSnap.antigravityBlock
+                        && AgentUsageSummary.movesWithClock(blockSnap, now: now),
+                     "AgentUsageSummary and AgentUsageStore compute 5-hour antigravityBlock and mark clock sensitivity")
     }
 
     private static func settingsAndUITiles(_ suite: TestSuite) {

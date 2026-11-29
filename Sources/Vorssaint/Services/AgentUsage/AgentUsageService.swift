@@ -107,6 +107,10 @@ final class AgentUsageService: ObservableObject {
     private var claudeAppHistory: AgentClaudeAppUsage.History?
     private var claudeAppSamples: [AgentClaudeAppUsage.Sample] { claudeAppHistory?.samples ?? [] }
     private var claudeAccountLimits: AgentLimits?
+    private var antigravityQuotaPath: String?
+    private var antigravityQuotaModified: Date?
+    private var antigravityQuotaReading: AgentAntigravityQuota.Reading?
+    private var antigravityPlan: AgentPlan?
     private var shippedPrices: AgentPriceList?
     private var previousLimits: [AgentProvider: AgentLimits] = [:]
     /// Warned windows, each waiting for its renewal.
@@ -230,6 +234,10 @@ final class AgentUsageService: ObservableObject {
             claudeProfileReading = ClaudeAccountProfile.Reading()
             claudeAppHistory = nil
             claudeAccountLimits = nil
+            antigravityQuotaPath = nil
+            antigravityQuotaModified = nil
+            antigravityQuotaReading = nil
+            antigravityPlan = nil
             savedMark = nil
             lastSave = .distantPast
         }
@@ -324,6 +332,7 @@ final class AgentUsageService: ObservableObject {
             // The account Claude Code uses picks the Claude app's readings.
             readClaudePlan()
             readClaudeApp(now: now)
+            readAntigravityQuota(now: now)
             store.reportsTransitions = true
             previousLimits = store.limits
             // A budget already passed before launch is history, not news.
@@ -694,6 +703,7 @@ final class AgentUsageService: ObservableObject {
             }
             readClaudePlan()
             readClaudeApp(now: now)
+            readAntigravityQuota(now: now)
             checkLimits()
             reportRenewals(now: now)
             if now.timeIntervalSince(lastSave) >= Self.saveInterval { saveProgress(now: now) }
@@ -714,13 +724,14 @@ final class AgentUsageService: ObservableObject {
         let claudeOrganization: String?
         let claudeIdentity: ClaudeAccountProfile.Identity?
         let claudeApp: [AgentClaudeAppUsage.Sample]
+        let antigravityPlan: AgentPlan?
     }
 
     /// Runs on `queue`.
     private var inputs: Inputs {
         Inputs(records: store.records.count, turns: store.turns, limits: store.limits, codexPlan: store.codexPlan,
                claudePlan: claudePlan, claudeOrganization: claudeOrganization, claudeIdentity: claudeIdentity,
-               claudeApp: claudeAppSamples)
+               claudeApp: claudeAppSamples, antigravityPlan: antigravityPlan)
     }
 
     /// Runs on `queue` and hands the finished snapshot to the main thread.
@@ -730,6 +741,7 @@ final class AgentUsageService: ObservableObject {
         var plans: [AgentProvider: AgentPlan] = [:]
         if let claudePlan { plans[.claude] = claudePlan }
         if let codex = AgentPlans.codex(planType: store.codexPlan) { plans[.codex] = codex }
+        if let antigravityPlan { plans[.antigravity] = antigravityPlan }
         let hasCursor = watchedRoots.contains { $0.provider == .cursor }
         let transcripts = hasCursor ? cursors.values.filter { $0.provider == .cursor } : []
         let next = store.snapshot(plans: plans, providers: enabled, now: Date(), cursorProjectsFound: hasCursor,
@@ -775,6 +787,12 @@ final class AgentUsageService: ObservableObject {
         guard store.reportsTransitions else { return }
         let threshold = NotchAgentSupport.limitThreshold() ?? NotchAgentSupport.defaultLimitThreshold
         for (provider, limits) in store.limits {
+            if provider == .antigravity, limits.source == .antigravityApp {
+                let now = Date()
+                if now.timeIntervalSince(limits.observedAt) >= AgentAntigravityQuota.freshness { continue }
+                let lastAntigravity = store.records.lazy.filter { $0.provider == .antigravity }.map(\.date).max()
+                if let lastAntigravity, lastAntigravity.timeIntervalSince(limits.observedAt) > 60 { continue }
+            }
             for window in AgentLimitSupport.crossings(previous: previousLimits[provider], current: limits,
                                                       threshold: threshold) {
                 warned[window.id] = (provider, window)
@@ -877,6 +895,39 @@ final class AgentUsageService: ObservableObject {
             store.setLimits(latest)
         } else {
             store.clearLimits(.claude)
+        }
+    }
+
+    /// Reads Antigravity IDE's synced local quota when its `state.vscdb` changes,
+    /// and re-evaluates expiration against `now` on every tick. Runs on `queue`.
+    private func readAntigravityQuota(now: Date) {
+        guard enabled.contains(.antigravity) else {
+            store.clearLimits(.antigravity)
+            antigravityQuotaPath = nil
+            antigravityQuotaModified = nil
+            antigravityQuotaReading = nil
+            antigravityPlan = nil
+            return
+        }
+        guard let url = AgentAntigravityQuota.databaseURL(home: home),
+              let modified = AgentAntigravityQuota.modified(at: url) else {
+            store.clearLimits(.antigravity)
+            antigravityQuotaPath = nil
+            antigravityQuotaModified = nil
+            antigravityQuotaReading = nil
+            antigravityPlan = nil
+            return
+        }
+        if url.path != antigravityQuotaPath || modified != antigravityQuotaModified {
+            antigravityQuotaPath = url.path
+            antigravityQuotaModified = modified
+            antigravityQuotaReading = AgentAntigravityQuota.read(from: url, observedAt: modified)
+        }
+        antigravityPlan = antigravityQuotaReading?.plan
+        if let reading = antigravityQuotaReading, let limits = AgentAntigravityQuota.limits(from: reading, now: now) {
+            store.setLimits(limits)
+        } else {
+            store.clearLimits(.antigravity)
         }
     }
 
