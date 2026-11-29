@@ -9,6 +9,7 @@ struct CodexAccountsSettings: View {
     @AppStorage(DefaultsKey.notchAgentsCodexProfiles) private var saved = ""
     /// Hiding the Limits card stops the checks, so Check limits greys out with it.
     @AppStorage(DefaultsKey.notchAgentsHiddenCards) private var hiddenCards = ""
+    @AppStorage(DefaultsKey.notchAgentsHiddenLimitProviders) private var hiddenLimitProviders = ""
     @ObservedObject private var service = CodexProfileLimitsService.shared
     @ObservedObject private var l10n = L10n.shared
     @State private var invalidFolder = false
@@ -54,6 +55,7 @@ struct CodexAccountsSettings: View {
                 Button(text.add) { addFolder() }
                     .disabled(profiles.count >= CodexAccountProfile.maximum)
                 if !profiles.isEmpty {
+                    let _ = (hiddenCards, hiddenLimitProviders)
                     Button(text.check) { service.refresh(force: true) }
                         .disabled(!service.isEnabled || service.states.allSatisfy(\.checking))
                 }
@@ -62,6 +64,7 @@ struct CodexAccountsSettings: View {
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
         .onAppear { service.synchronize() }
+        .onChange(of: [hiddenCards, hiddenLimitProviders]) { _, _ in service.synchronize() }
         .alert(text.chooseFolder, isPresented: $invalidFolder) {
             Button("OK", role: .cancel) {}
         } message: {

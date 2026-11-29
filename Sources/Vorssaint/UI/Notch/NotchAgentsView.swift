@@ -14,6 +14,7 @@ struct NotchAgentsView: View {
     @AppStorage(DefaultsKey.notchAgentsLimitDisplay) private var display = NotchAgentLimitDisplay.remaining.rawValue
     @AppStorage(DefaultsKey.notchAgentsCardOrder) private var cardOrder = ""
     @AppStorage(DefaultsKey.notchAgentsHiddenCards) private var hiddenCards = ""
+    @AppStorage(DefaultsKey.notchAgentsHiddenLimitProviders) private var hiddenLimitProviders = ""
     @AppStorage(DefaultsKey.notchAgentsClaude) private var claude = true
     @AppStorage(DefaultsKey.notchAgentsCodex) private var codex = true
     @AppStorage(DefaultsKey.notchAgentsOpenCode) private var opencode = true
@@ -27,7 +28,7 @@ struct NotchAgentsView: View {
     /// The Codex homes the person added, each with a card in the Limits
     /// card's place, so none while that card is hidden.
     private var codexAccounts: [CodexProfileLimitsState] {
-        _ = (codex, hiddenCards)
+        _ = (codex, hiddenCards, hiddenLimitProviders)
         return NotchAgentSupport.showsCodexAccounts() ? accounts.states : []
     }
 
@@ -41,10 +42,11 @@ struct NotchAgentsView: View {
 
     private var rows: [[NotchAgentTile]] {
         // The strings are read here so a change in Settings redraws the page.
-        _ = (cardOrder, hiddenCards)
+        _ = (cardOrder, hiddenCards, hiddenLimitProviders)
         return NotchAgentSupport.rows(NotchAgentSupport.tiles(cards: NotchAgentSupport.cards(), providers: providers,
                                                               codexAccounts: codexAccounts.map(\.id),
                                                               claudeAccount: usage.claudeProfile.isDefault ? nil : usage.claudeProfile.id,
+                                                              hiddenLimitProviders: NotchAgentSupport.hiddenLimitProviders(),
                                                               snapshot: usage.snapshot),
                                       width: size.width)
     }

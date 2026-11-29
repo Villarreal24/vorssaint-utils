@@ -17,6 +17,7 @@ struct NotchAgentsSettingsControls: View {
     @AppStorage(DefaultsKey.notchAgentsAntigravity) private var antigravity = true
     @AppStorage(DefaultsKey.notchAgentsCardOrder) private var cardOrder = ""
     @AppStorage(DefaultsKey.notchAgentsHiddenCards) private var hiddenCards = ""
+    @AppStorage(DefaultsKey.notchAgentsHiddenLimitProviders) private var hiddenLimitProviders = ""
     @AppStorage(DefaultsKey.notchAgentsLimitDisplay) private var limitDisplay = NotchAgentLimitDisplay.remaining.rawValue
     @AppStorage(DefaultsKey.notchAgentsLimitFocus) private var limitFocus = NotchAgentLimitFocus.mostUsed.rawValue
     @AppStorage(DefaultsKey.notchAgentsLiveActivity) private var liveActivity = true
@@ -42,6 +43,12 @@ struct NotchAgentsSettingsControls: View {
         let stored = cardOrder.split(separator: ",").compactMap { NotchAgentCard(rawValue: String($0)) }
         var seen = Set<NotchAgentCard>()
         return (stored + NotchAgentCard.allCases).filter { seen.insert($0).inserted }
+    }
+
+    private var enabledLimitProviders: [AgentProvider] {
+        [(.claude, claude), (.codex, codex), (.opencode, opencode), (.antigravity, antigravity)]
+            .filter(\.1)
+            .map(\.0)
     }
 
     var body: some View {
@@ -80,6 +87,16 @@ struct NotchAgentsSettingsControls: View {
             if codex, cardBinding(.resets).wrappedValue {
                 Text(text.resetsHelp).font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+            if cardBinding(.limits).wrappedValue, !enabledLimitProviders.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(text.limitsProviders).font(.subheadline.weight(.medium))
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 112), spacing: 8)], spacing: 8) {
+                        ForEach(enabledLimitProviders) { provider in
+                            limitProviderChip(provider)
+                        }
+                    }
+                }
             }
             SettingsChoiceRow(symbol: NotchAgentCard.limits.symbol, title: text.limitsAs, selection: $limitDisplay) {
                 Text(text.remaining).tag(NotchAgentLimitDisplay.remaining.rawValue)
@@ -171,7 +188,7 @@ struct NotchAgentsSettingsControls: View {
         }
         // Cards and agents set the page's height, and the live reading the
         // closed island's width, which the island follows.
-        .onChange(of: [cardOrder, hiddenCards, String(claude), String(codex), String(opencode), String(copilot),
+        .onChange(of: [cardOrder, hiddenCards, hiddenLimitProviders, String(claude), String(codex), String(opencode), String(copilot),
                        String(cursor), String(antigravity), String(liveActivity), readout, limitDisplay, limitFocus]) { _, _ in
             NotchService.shared.syncWithPreferences()
         }
@@ -299,13 +316,54 @@ struct NotchAgentsSettingsControls: View {
     }
 
     private func cardBinding(_ card: NotchAgentCard) -> Binding<Bool> {
+        csvInclusionBinding($hiddenCards, key: card.rawValue)
+    }
+
+    private func limitProviderBinding(_ provider: AgentProvider) -> Binding<Bool> {
+        csvInclusionBinding($hiddenLimitProviders, key: provider.rawValue)
+    }
+
+    private func csvInclusionBinding(_ storage: Binding<String>, key: String) -> Binding<Bool> {
         Binding {
-            !hiddenCards.split(separator: ",").contains(Substring(card.rawValue))
+            !storage.wrappedValue.split(separator: ",").contains(Substring(key))
         } set: { shown in
-            var hidden = Set(hiddenCards.split(separator: ",").map(String.init))
-            if shown { hidden.remove(card.rawValue) } else { hidden.insert(card.rawValue) }
-            hiddenCards = hidden.sorted().joined(separator: ",")
+            var hidden = Set(storage.wrappedValue.split(separator: ",").map(String.init))
+            if shown { hidden.remove(key) } else { hidden.insert(key) }
+            storage.wrappedValue = hidden.sorted().joined(separator: ",")
         }
+    }
+
+    private func limitProviderChip(_ provider: AgentProvider) -> some View {
+        let included = limitProviderBinding(provider).wrappedValue
+        return Button {
+            limitProviderBinding(provider).wrappedValue.toggle()
+        } label: {
+            HStack(spacing: 8) {
+                NotchAgentMark(provider: provider, size: 13)
+                    .frame(width: 22, height: 22)
+                    .background(provider.tint.opacity(included ? 0.16 : 0.08),
+                                in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .accessibilityHidden(true)
+                Text(provider.displayName)
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Image(systemName: included ? "checkmark.circle.fill" : "plus.circle")
+                    .font(.system(size: 14))
+                    .foregroundStyle(included ? Color.accentColor : .secondary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity)
+            .background(included ? Color.accentColor.opacity(0.08) : Color.secondary.opacity(0.05),
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(included ? Color.accentColor.opacity(0.35) : .clear, lineWidth: 1)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(included ? .isSelected : [])
     }
 
     /// VoiceOver's way to reorder the cards, which otherwise only drag.
