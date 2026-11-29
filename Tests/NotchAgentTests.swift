@@ -3232,13 +3232,16 @@ enum NotchAgentTests {
         let unused = !used(page: false) && !used(page: true)
         defaults.set("", forKey: DefaultsKey.notchAgentsHiddenCards)
         let card = !used(page: false) && used(page: true)
+        defaults.set("opencode,codex,claude,antigravity", forKey: DefaultsKey.notchAgentsHiddenLimitProviders)
+        let allHidden = !used(page: false) && !used(page: true)
+        defaults.set("", forKey: DefaultsKey.notchAgentsHiddenLimitProviders)
         defaults.set("limits", forKey: DefaultsKey.notchAgentsHiddenCards)
         defaults.set(NotchAgentReadout.limit.rawValue, forKey: DefaultsKey.notchAgentsReadout)
         let readout = used(page: false)
         defaults.set(false, forKey: DefaultsKey.notchAgentsLiveActivity)
         let liveOff = !used(page: false)
         defaults.set(NotchIdleContent.agents.rawValue, forKey: DefaultsKey.notchIdleContent)
-        suite.expect(alerts && unused && card && readout && liveOff && used(page: false),
+        suite.expect(alerts && unused && card && allHidden && readout && liveOff && used(page: false),
                      "limits are in use for their alerts, a live limit reading, the resting island or the page's Limits card, and only then")
     }
 
@@ -3308,7 +3311,7 @@ enum NotchAgentTests {
         let keys = [DefaultsKey.notchAgentsEnabled, DefaultsKey.notchAgentsClaude, DefaultsKey.notchAgentsCodex,
                     DefaultsKey.notchAgentsOpenCode, DefaultsKey.notchAgentsCopilot, DefaultsKey.notchAgentsCursor,
                     DefaultsKey.notchAgentsAntigravity,
-                    DefaultsKey.notchAgentsCardOrder, DefaultsKey.notchAgentsHiddenCards, DefaultsKey.notchAgentsPeriod,
+                    DefaultsKey.notchAgentsCardOrder, DefaultsKey.notchAgentsHiddenCards, DefaultsKey.notchAgentsHiddenLimitProviders, DefaultsKey.notchAgentsPeriod,
                     DefaultsKey.notchAgentsLimitDisplay, DefaultsKey.notchAgentsLimitFocus, DefaultsKey.notchAgentsLiveActivity, DefaultsKey.notchAgentsReadout,
                     DefaultsKey.notchAgentsFinishAlert, DefaultsKey.notchAgentsFinishMinimum, DefaultsKey.notchAgentsLimitAlert,
                     DefaultsKey.notchAgentsLimitThreshold, DefaultsKey.notchAgentsDailyBudget, DefaultsKey.notchAgentsPriceUpdates]
@@ -3332,6 +3335,28 @@ enum NotchAgentTests {
                         == [limits, codex, trend] && !AgentProvider.copilot.reportsLimits
                         && !NotchAgentSupport.tiles(cards: [.limits], providers: [.copilot]).contains(copilot),
                      "only agents whose local logs report plan allowances get a limits card")
+
+        let opencodeTile = NotchAgentTile(card: .limits, provider: .opencode)
+        let antigravityTile = NotchAgentTile(card: .limits, provider: .antigravity)
+        suite.expect(NotchAgentSupport.tiles(cards: [.limits, .spend], providers: [.codex, .opencode, .antigravity])
+                        == [codex, opencodeTile, antigravityTile, spend]
+                        && NotchAgentSupport.tiles(cards: [.limits, .spend], providers: [.codex, .opencode, .antigravity],
+                                                   hiddenLimitProviders: [.opencode])
+                        == [codex, antigravityTile, spend],
+                     "hiding OpenCode from Limits removes only its limits tile while keeping Spend and other harnesses")
+
+        let limitDomain = "com.vorssaint.tests.limit-providers.\(UUID().uuidString)"
+        let limitDefaults = UserDefaults(suiteName: limitDomain)!
+        defer { limitDefaults.removePersistentDomain(forName: limitDomain) }
+        for (key, value) in Defaults.registeredDefaults where key.hasPrefix("notch") { limitDefaults.set(value, forKey: key) }
+        limitDefaults.set("opencode,cursor,unknown,pi", forKey: DefaultsKey.notchAgentsHiddenLimitProviders)
+        suite.expect(NotchAgentSupport.hiddenLimitProviders(in: limitDefaults) == [.opencode]
+                        && NotchAgentSupport.limitProviders(in: limitDefaults) == [.claude, .codex, .antigravity]
+                        && NotchAgentSupport.showsCodexAccounts(in: limitDefaults),
+                     "hiddenLimitProviders ignores unknown or non-limit providers and keeps Codex accounts active")
+        limitDefaults.set("codex,opencode", forKey: DefaultsKey.notchAgentsHiddenLimitProviders)
+        suite.expect(!NotchAgentSupport.showsCodexAccounts(in: limitDefaults),
+                     "hiding Codex from Limits also hides its extra Codex account cards")
         let resets = NotchAgentTile(card: .resets, provider: .codex)
         suite.expect(NotchAgentSupport.tiles(cards: [.resets, .spend], providers: [.claude, .codex, .copilot]) == [resets, spend]
                         && NotchAgentSupport.tiles(cards: [.resets, .spend], providers: [.claude, .copilot]) == [spend],

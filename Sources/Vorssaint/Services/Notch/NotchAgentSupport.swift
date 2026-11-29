@@ -137,6 +137,20 @@ enum NotchAgentSupport {
             .split(separator: ",").compactMap { NotchAgentCard(rawValue: String($0)) })
     }
 
+    /// Limit-capable providers explicitly hidden from the Limits section.
+    static func hiddenLimitProviders(in defaults: UserDefaults = .standard) -> Set<AgentProvider> {
+        Set((defaults.string(forKey: DefaultsKey.notchAgentsHiddenLimitProviders) ?? "")
+            .split(separator: ",")
+            .compactMap { AgentProvider(rawValue: String($0)) }
+            .filter(\.reportsLimits))
+    }
+
+    /// Enabled providers that report limits and are not hidden from Limits.
+    static func limitProviders(in defaults: UserDefaults = .standard) -> [AgentProvider] {
+        let hidden = hiddenLimitProviders(in: defaults)
+        return providers(in: defaults).filter { $0.reportsLimits && !hidden.contains($0) }
+    }
+
     static func cards(in defaults: UserDefaults = .standard) -> [NotchAgentCard] {
         let hidden = hiddenCards(in: defaults)
         return orderedCards(in: defaults).filter { !hidden.contains($0) }
@@ -144,7 +158,9 @@ enum NotchAgentSupport {
 
     /// Added Codex accounts have cards only in the Limits card's place.
     static func showsCodexAccounts(in defaults: UserDefaults = .standard) -> Bool {
-        providers(in: defaults).contains(.codex) && !hiddenCards(in: defaults).contains(.limits)
+        providers(in: defaults).contains(.codex)
+            && !hiddenCards(in: defaults).contains(.limits)
+            && !hiddenLimitProviders(in: defaults).contains(.codex)
     }
 
     static func period(in defaults: UserDefaults = .standard) -> AgentPeriod {
@@ -232,7 +248,7 @@ enum NotchAgentSupport {
         limitThreshold(in: defaults) != nil
             || (showsLiveActivity(in: defaults) && readout(in: defaults) == .limit)
             || NotchSupport.idleContent(in: defaults) == .agents
-            || (pageShown && !hiddenCards(in: defaults).contains(.limits))
+            || (pageShown && !hiddenCards(in: defaults).contains(.limits) && !limitProviders(in: defaults).isEmpty)
     }
 
     // MARK: Strip
@@ -327,12 +343,13 @@ enum NotchAgentSupport {
     /// card, the usual home among them when they add it.
     static func tiles(cards: [NotchAgentCard], providers: [AgentProvider],
                       codexAccounts: [String] = [], claudeAccount: String? = nil,
+                      hiddenLimitProviders: Set<AgentProvider> = [],
                       snapshot: AgentUsageSnapshot = AgentUsageSnapshot()) -> [NotchAgentTile] {
         let activityOnly = providers == [.cursor] && !snapshot.days.contains { ($0.byProvider[.cursor]?.tokens.total ?? 0) > 0 }
         let shown = activityOnly ? cards.filter { $0 == .live } : cards
         return shown.flatMap { card -> [NotchAgentTile] in
             switch card {
-            case .limits: return providers.filter(\.reportsLimits).flatMap { provider -> [NotchAgentTile] in
+            case .limits: return providers.filter { $0.reportsLimits && !hiddenLimitProviders.contains($0) }.flatMap { provider -> [NotchAgentTile] in
                 if provider == .claude, let claudeAccount {
                     return [NotchAgentTile(card: .limits, provider: provider, accountID: claudeAccount)]
                 }
