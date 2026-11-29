@@ -274,15 +274,13 @@ private struct NotchAgentLimitsCard: View {
     /// A reading from a while ago: still the latest known, shown quieter
     /// until it is checked again.
     private var stale: Bool {
-        NotchAgentSupport.limitsAreStale(limits, provider: provider, account: account != nil, now: now)
+        NotchAgentSupport.limitsAreStale(limits, provider: provider, account: account != nil,
+                                         lastActivity: snapshot.lastActivity[provider], now: now)
     }
 
     /// Two rows fit: the session and whichever longer window binds first.
     private var windows: [AgentLimitWindow] {
-        let all = (limits?.windows ?? []).map { AgentLimitSupport.current($0, at: now) }
-        let session = all.first { $0.kind == .session }
-        let longer = all.filter { $0.kind != .session }.max { $0.usedPercent < $1.usedPercent }
-        return [session, longer].compactMap { $0 }
+        NotchAgentSupport.limitCardWindows(limits, provider: provider, now: now)
     }
 
     var body: some View {
@@ -350,7 +348,7 @@ private struct NotchAgentLimitsCard: View {
 
     /// How old a reading is, once it is old enough to have missed use elsewhere.
     @ViewBuilder private var caption: some View {
-        if let observed = limits?.observedAt, now.timeIntervalSince(observed) > 600 {
+        if let observed = limits?.observedAt, stale || now.timeIntervalSince(observed) > 600 {
             Text(text.updated(observed.formatted(.relative(presentation: .named, unitsStyle: .abbreviated)
                 .locale(locale))))
                 .font(.system(size: 9.5))
@@ -415,31 +413,14 @@ private struct NotchAgentLimitsCard: View {
     /// five hours after its first request, so the window itself is known.
     @ViewBuilder private var estimate: some View {
         if provider == .claude, let block = snapshot.claudeBlock {
-            let length = block.end.timeIntervalSince(block.start)
-            let amount = AgentFormat.cost(block.totals)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 5) {
-                    Text(text.session)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.85))
-                    Label(countdown(to: block.end), systemImage: "arrow.clockwise")
-                        .labelStyle(NotchAgentInlineLabel())
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(.secondary)
-                    Spacer(minLength: 2)
-                    Text(amount)
-                        .font(.system(size: 12, weight: .semibold, design: .rounded))
-                        .monospacedDigit()
-                        .accessibilityLabel(text.costDescription(amount, partial: block.totals.hasPartialCost))
-                }
-                NotchAgentMeter(value: length > 0 ? now.timeIntervalSince(block.start) / length : 0,
-                                tint: provider.tint, height: 4, dimmed: true)
-            }
-            .help(text.costDescription(text.estimated, partial: block.totals.hasPartialCost))
+            sessionBlockMeter(block)
             setUpLimits
         } else if provider == .claude {
             Text(text.noSession).font(.system(size: 10.5)).foregroundStyle(.secondary)
             setUpLimits
+        } else if provider == .antigravity, let block = snapshot.antigravityBlock {
+            sessionBlockMeter(block)
+            tokenSummaryLine(block.totals)
         } else if provider == .opencode || provider == .antigravity {
             let todayUsage = snapshot.usage(.today).byProvider[provider]
             if let todayUsage, todayUsage.tokens.total > 0 || todayUsage.requests > 0 || todayUsage.cost > 0 {
@@ -456,18 +437,7 @@ private struct NotchAgentLimitsCard: View {
                             .accessibilityLabel(text.costDescription(amount, partial: todayUsage.hasPartialCost))
                     }
                     .help(todayUsage.hasPartialCost ? text.partialCostNote : text.valueNote)
-                    HStack(spacing: 4) {
-                        Text(AgentFormat.tokens(todayUsage.tokens.total))
-                            .font(.system(size: 9.5))
-                            .foregroundStyle(.secondary)
-                        if let rate = todayUsage.tokens.cacheHitRate, rate > 0 {
-                            Text("· " + text.cached(AgentFormat.percent(rate)))
-                                .font(.system(size: 9.5))
-                                .foregroundStyle(.tertiary)
-                        }
-                        Spacer()
-                        lastUsed
-                    }
+                    tokenSummaryLine(todayUsage)
                 }
             } else {
                 Text(text.noSession).font(.system(size: 10.5)).foregroundStyle(.secondary)
@@ -475,6 +445,45 @@ private struct NotchAgentLimitsCard: View {
             }
         } else {
             Text(text.waitingForLimits).font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(2)
+            lastUsed
+        }
+    }
+
+    private func sessionBlockMeter(_ block: AgentBlock) -> some View {
+        let length = block.end.timeIntervalSince(block.start)
+        let amount = AgentFormat.cost(block.totals)
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 5) {
+                Text(text.session)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.85))
+                Label(countdown(to: block.end), systemImage: "arrow.clockwise")
+                    .labelStyle(NotchAgentInlineLabel())
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 2)
+                Text(amount)
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .accessibilityLabel(text.costDescription(amount, partial: block.totals.hasPartialCost))
+            }
+            NotchAgentMeter(value: length > 0 ? now.timeIntervalSince(block.start) / length : 0,
+                            tint: provider.tint, height: 4, dimmed: true)
+        }
+        .help(text.costDescription(text.estimated, partial: block.totals.hasPartialCost))
+    }
+
+    private func tokenSummaryLine(_ totals: AgentTotals) -> some View {
+        HStack(spacing: 4) {
+            Text(AgentFormat.tokens(totals.tokens.total))
+                .font(.system(size: 9.5))
+                .foregroundStyle(.secondary)
+            if let rate = totals.tokens.cacheHitRate, rate > 0 {
+                Text("· " + text.cached(AgentFormat.percent(rate)))
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.tertiary)
+            }
+            Spacer()
             lastUsed
         }
     }

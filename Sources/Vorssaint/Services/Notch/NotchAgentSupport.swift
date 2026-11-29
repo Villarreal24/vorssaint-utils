@@ -411,13 +411,34 @@ enum NotchAgentSupport {
     }
 
     /// A reading old enough to have missed use elsewhere shows quieter: an
-    /// account card's after missed checks, and among the others only
-    /// Claude's, which the Claude app or Claude Code took a while ago.
-    static func limitsAreStale(_ limits: AgentLimits?, provider: AgentProvider, account: Bool, now: Date) -> Bool {
+    /// account card's after missed checks, Claude's past Desktop freshness, and
+    /// Antigravity's past its freshness window or once newer CLI/IDE activity
+    /// occurred after the IDE synced `state.vscdb`.
+    static func limitsAreStale(_ limits: AgentLimits?, provider: AgentProvider, account: Bool,
+                               lastActivity: Date? = nil, now: Date) -> Bool {
         guard let limits else { return false }
         let age = now.timeIntervalSince(limits.observedAt)
         if account { return age >= accountStaleness }
-        return provider == .claude && age >= AgentClaudeAppUsage.freshness
+        if provider == .claude { return age >= AgentClaudeAppUsage.freshness }
+        if provider == .antigravity {
+            if age >= AgentAntigravityQuota.freshness { return true }
+            if let lastActivity, lastActivity.timeIntervalSince(limits.observedAt) > 60 { return true }
+        }
+        return false
+    }
+
+    /// Two rows fit on a Limits card: the session window paired with whichever
+    /// longer window binds first, or up to two diverging pools for Antigravity.
+    static func limitCardWindows(_ limits: AgentLimits?, provider: AgentProvider, now: Date) -> [AgentLimitWindow] {
+        let all = (limits?.windows ?? []).map { AgentLimitSupport.current($0, at: now) }
+        let session = all.first { $0.kind == .session }
+        if session == nil, provider == .antigravity {
+            return Array(all.sorted {
+                $0.usedPercent != $1.usedPercent ? $0.usedPercent > $1.usedPercent : $0.id < $1.id
+            }.prefix(2))
+        }
+        let longer = all.filter { $0.kind != .session }.max { $0.usedPercent < $1.usedPercent }
+        return [session, longer].compactMap { $0 }
     }
 
     static func contentHeight(_ rows: [[NotchAgentTile]]) -> CGFloat {

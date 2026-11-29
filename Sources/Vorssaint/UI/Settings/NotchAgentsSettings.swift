@@ -46,9 +46,10 @@ struct NotchAgentsSettingsControls: View {
     }
 
     private var enabledLimitProviders: [AgentProvider] {
-        [(.claude, claude), (.codex, codex), (.opencode, opencode), (.antigravity, antigravity)]
-            .filter(\.1)
-            .map(\.0)
+        let items: [(provider: AgentProvider, on: Bool)] = [
+            (.claude, claude), (.codex, codex), (.opencode, opencode), (.antigravity, antigravity)
+        ]
+        return items.filter(\.on).map(\.provider)
     }
 
     var body: some View {

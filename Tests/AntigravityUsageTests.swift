@@ -13,6 +13,7 @@ enum AntigravityUsageTests {
         liveTurnLifecycle(suite)
         discoveryPollingAndArchive(suite)
         quotaAndSessionBlocks(suite)
+        hybridLimitsCardAndStaleness(suite)
         settingsAndUITiles(suite)
     }
 
@@ -960,6 +961,50 @@ enum AntigravityUsageTests {
                         && cachedSnap.antigravityBlock == blockSnap.antigravityBlock
                         && AgentUsageSummary.movesWithClock(blockSnap, now: now),
                      "AgentUsageSummary and AgentUsageStore compute 5-hour antigravityBlock and mark clock sensitivity")
+    }
+
+    private static func hybridLimitsCardAndStaleness(_ suite: TestSuite) {
+        let now = Date(timeIntervalSince1970: 1_795_900_000)
+        let freshObserved = now.addingTimeInterval(-5 * 60)
+        let staleObserved = now.addingTimeInterval(-31 * 60)
+        let resetFuture = now.addingTimeInterval(3 * 86_400)
+
+        let freshLimits = AgentLimits(provider: .antigravity, windows: [
+            AgentLimitWindow(id: "antigravity.weekly", kind: .weekly, minutes: 10_080, scope: nil,
+                             usedPercent: 25, resetsAt: resetFuture)
+        ], observedAt: freshObserved, source: .antigravityApp)
+        let staleLimits = AgentLimits(provider: .antigravity, windows: freshLimits.windows,
+                                      observedAt: staleObserved, source: .antigravityApp)
+
+        suite.expect(!NotchAgentSupport.limitsAreStale(freshLimits, provider: .antigravity, account: false,
+                                                       lastActivity: freshObserved.addingTimeInterval(30), now: now)
+                        && NotchAgentSupport.limitsAreStale(staleLimits, provider: .antigravity, account: false,
+                                                            lastActivity: nil, now: now)
+                        && NotchAgentSupport.limitsAreStale(freshLimits, provider: .antigravity, account: false,
+                                                            lastActivity: freshObserved.addingTimeInterval(120), now: now),
+                     "Antigravity limits turn stale after 30 minutes or whenever newer CLI/IDE activity occurred")
+
+        let twoWeeklyPools = AgentLimits(provider: .antigravity, windows: [
+            AgentLimitWindow(id: "antigravity.claude.weekly", kind: .weekly, minutes: 10_080, scope: "Claude",
+                             usedPercent: 75, resetsAt: resetFuture),
+            AgentLimitWindow(id: "antigravity.gemini.weekly", kind: .weekly, minutes: 10_080, scope: "Gemini",
+                             usedPercent: 35, resetsAt: resetFuture)
+        ], observedAt: freshObserved, source: .antigravityApp)
+        let pickedTwo = NotchAgentSupport.limitCardWindows(twoWeeklyPools, provider: .antigravity, now: now)
+        suite.expect(pickedTwo.map(\.id) == ["antigravity.claude.weekly", "antigravity.gemini.weekly"],
+                     "Antigravity shows up to two diverging weekly model-family pools")
+
+        let codexWindows = AgentLimits(provider: .codex, windows: [
+            AgentLimitWindow(id: "codex.session", kind: .session, minutes: 300, scope: nil,
+                             usedPercent: 10, resetsAt: now.addingTimeInterval(3600)),
+            AgentLimitWindow(id: "codex.weekly.a", kind: .weekly, minutes: 10_080, scope: nil,
+                             usedPercent: 40, resetsAt: resetFuture),
+            AgentLimitWindow(id: "codex.weekly.b", kind: .weekly, minutes: 10_080, scope: "Spark",
+                             usedPercent: 80, resetsAt: resetFuture)
+        ], observedAt: freshObserved, source: .account)
+        suite.expect(NotchAgentSupport.limitCardWindows(codexWindows, provider: .codex, now: now).map(\.id)
+                        == ["codex.session", "codex.weekly.b"],
+                     "Codex and Claude continue pairing session with the highest non-session window")
     }
 
     private static func settingsAndUITiles(_ suite: TestSuite) {
